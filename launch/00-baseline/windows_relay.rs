@@ -112,6 +112,8 @@ pub fn exercise(tx: File, rx: File) -> u8 {
     let initial = allocate().unwrap();
     assert_eq!(initial, PipelineNamespaceId(2));
     PipelineNamespace::set_installer_broker(allocate).unwrap();
+    PipelineNamespace::configure_for_script(|| panic!("unexpected Constellation fallback"));
+    println!("script_configured=true constellation_evaluated=false");
     PipelineNamespace::install(initial);
     let script = PipelineId::new();
     assert_eq!((script.namespace_id, script.index.0.get()), (initial, 1));
