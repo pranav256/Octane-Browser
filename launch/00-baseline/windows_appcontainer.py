@@ -5,6 +5,7 @@ failed, even if the separate inherited pipe and containment checks passed.
 Use --channels instead of an rlib to test the standalone broker ID protocol.
 Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib]
 for the local-channel relay or multiprocess broker provider, respectively.
+Use --silent with the same libraries to hold a worker reply past its deadline.
 Pass exact hashed rlib paths when the build directory contains multiple versions.
 """
 
@@ -25,15 +26,17 @@ def run(*args: str | Path) -> str:
 
 def main() -> int:
     source = Path(__file__).resolve()
-    channels = sys.argv[1] in ("--channels", "--relay", "--provider")
+    channels = sys.argv[1] in ("--channels", "--relay", "--provider", "--silent")
     if channels:
         probe = source.with_name("windows_channels.rs")
         dependencies = []
-        if sys.argv[1] in ("--relay", "--provider"):
+        if sys.argv[1] != "--channels":
             deps = Path(sys.argv[2]).resolve(strict=True)
             dependencies = ["--cfg", "servo_relay", "-L", f"dependency={deps}"]
-            if sys.argv[1] == "--provider":
+            if sys.argv[1] in ("--provider", "--silent"):
                 dependencies.extend(["--cfg", "namespace_provider"])
+            if sys.argv[1] == "--silent":
+                dependencies.extend(["--cfg", "silent_broker"])
             for index, name in enumerate(("servo_config", "servo_base"), start=3):
                 matches = list(deps.glob(f"lib{name}-*.rlib"))
                 if len(sys.argv) > index:

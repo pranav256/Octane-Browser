@@ -3,6 +3,7 @@
 mod windows_relay;
 use std::ffi::OsStr;
 use std::fs::File;
+#[cfg(not(namespace_provider))]
 use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
@@ -106,18 +107,10 @@ fn request(
 ) -> [u8; FRAME] {
     let mut request = frame(op, id, bytes);
     request[5..9].copy_from_slice(&(claimed_len as u32).to_le_bytes());
-    exchange(input, output, &request).unwrap()
-}
-
-fn exchange(
-    input: &mut File,
-    output: &mut File,
-    request: &[u8; FRAME],
-) -> std::io::Result<[u8; FRAME]> {
-    input.write_all(request)?;
+    input.write_all(&request).unwrap();
     let mut response = [0; FRAME];
-    output.read_exact(&mut response)?;
-    Ok(response)
+    output.read_exact(&mut response).unwrap();
+    response
 }
 
 fn child(args: &[std::ffi::OsString]) -> u8 {

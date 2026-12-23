@@ -23,6 +23,9 @@ const FULL: u8 = 5;
 const EMPTY: u8 = 6;
 const EXHAUSTED: u8 = 7;
 const WAIT: Duration = Duration::from_secs(1);
+#[cfg(namespace_provider)]
+const DEADLINE: Duration = Duration::from_millis(250);
+const RELEASE_LATE: u8 = 3;
 
 pub fn initialize() {
     opts::initialize_options(Opts {
@@ -32,22 +35,78 @@ pub fn initialize() {
 }
 
 #[cfg(namespace_provider)]
-pub fn exercise(mut tx: File, mut rx: File) -> u8 {
+fn wait_for_frame(pipe: &File, deadline: std::time::Instant) -> std::io::Result<()> {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::ptr::null_mut;
+
+    unsafe extern "system" {
+        fn PeekNamedPipe(
+            pipe: *mut c_void,
+            buffer: *mut c_void,
+            size: u32,
+            read: *mut u32,
+            available: *mut u32,
+            remaining: *mut u32,
+        ) -> i32;
+    }
+    loop {
+        let mut available = 0;
+        // SAFETY: the pipe stays open and only the byte count is requested. There is one reader.
+        let ok = unsafe {
+            PeekNamedPipe(
+                pipe.as_raw_handle(),
+                null_mut(),
+                0,
+                null_mut(),
+                &mut available,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        if available as usize >= FRAME {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[cfg(namespace_provider)]
+pub fn exercise(tx: File, rx: File) -> u8 {
     use std::io::{ErrorKind, Result};
     use std::time::Instant;
 
     initialize();
     assert!(opts::get().multiprocess);
+    // The test alone retains handles to release and inspect a late reply after timeout.
+    let controls = cfg!(silent_broker).then(|| (tx.try_clone().unwrap(), rx.try_clone().unwrap()));
+    let mut connection = Some((tx, rx));
     let mut allocate = move || -> Result<PipelineNamespaceId> {
-        let ack = super::exchange(&mut tx, &mut rx, &frame(ALLOCATE, REQUEST_PORT, &[]))?;
+        // Replies have no request IDs. Retire both handles on any incomplete exchange.
+        let (mut tx, mut rx) = connection.take().ok_or(ErrorKind::NotConnected)?;
+        let deadline = Instant::now() + DEADLINE;
+        let mut exchange = |op, port| -> Result<[u8; FRAME]> {
+            tx.write_all(&frame(op, port, &[]))?;
+            wait_for_frame(&rx, deadline)?;
+            let mut response = [0; FRAME];
+            rx.read_exact(&mut response)?;
+            Ok(response)
+        };
+        let ack = exchange(ALLOCATE, REQUEST_PORT)?;
         if ack != frame(OK, REQUEST_PORT, &[]) {
             return Err(ErrorKind::InvalidData.into());
         }
-        let response = super::exchange(&mut tx, &mut rx, &frame(RECEIVE, REPLY_PORT, &[]))?;
+        let response = exchange(RECEIVE, REPLY_PORT)?;
         let payload: [u8; 4] = response[9..13].try_into().unwrap();
         if response != frame(OK, REPLY_PORT, &payload) {
             return Err(ErrorKind::InvalidData.into());
         }
+        connection = Some((tx, rx));
         Ok(PipelineNamespaceId(u32::from_le_bytes(payload)))
     };
     let initial = allocate().unwrap();
@@ -57,7 +116,8 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     let script = PipelineId::new();
     assert_eq!((script.namespace_id, script.index.0.get()), (initial, 1));
     println!("multiprocess=true broker_provider=true script_id={script:?}");
-    for expected in [3, 4] {
+    let last = if cfg!(silent_broker) { 3 } else { 4 };
+    for expected in 3..=last {
         let worker = std::thread::spawn(|| {
             PipelineNamespace::auto_install();
             PipelineId::new()
@@ -67,23 +127,44 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
         assert_eq!(id.index.0.get(), 1);
         println!("auto_install=true pipeline_id={id:?}");
     }
-    let start = Instant::now();
-    std::thread::spawn(|| {
-        let error = PipelineNamespace::try_auto_install().unwrap_err();
+    let failed_worker = || {
+        let start = Instant::now();
+        let kind = std::thread::spawn(|| {
+            let error = PipelineNamespace::try_auto_install().unwrap_err();
+            servo_base::id::PIPELINE_NAMESPACE.with(|slot| assert!(slot.get().is_none()));
+            error.kind()
+        })
+        .join()
+        .unwrap();
+        let elapsed = start.elapsed();
+        assert!(elapsed < WAIT);
+        println!(
+            "error={kind:?} namespace_unset=true elapsed_us={}",
+            elapsed.as_micros()
+        );
+        (kind, elapsed)
+    };
+    let (kind, elapsed) = failed_worker();
+    if let Some((mut release, mut observe)) = controls {
+        assert_eq!(kind, ErrorKind::TimedOut);
+        assert!(elapsed >= DEADLINE);
+        release.write_all(&frame(RELEASE_LATE, 0, &[])).unwrap();
+        wait_for_frame(&observe, Instant::now() + WAIT).unwrap();
+        assert_eq!(failed_worker().0, ErrorKind::NotConnected);
+        let mut late = [0; FRAME];
+        observe.read_exact(&mut late).unwrap();
+        assert_eq!(late, frame(OK, REPLY_PORT, &4u32.to_le_bytes()));
+        println!("silent_timeout=true late_namespace=4 reused=false");
+    } else {
         assert!(matches!(
-            error.kind(),
+            kind,
             ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe
         ));
-        servo_base::id::PIPELINE_NAMESPACE.with(|slot| assert!(slot.get().is_none()));
-    })
-    .join()
-    .unwrap();
-    let elapsed = start.elapsed();
-    assert!(elapsed < WAIT);
-    println!(
-        "broker_disconnect=true namespace_unset=true elapsed_us={}",
-        elapsed.as_micros()
-    );
+        println!(
+            "broker_disconnect=true namespace_unset=true elapsed_us={}",
+            elapsed.as_micros()
+        );
+    }
     0
 }
 
@@ -204,6 +285,23 @@ pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
                 let id = queue
                     .try_recv_timeout(WAIT)
                     .map_err(|_| "callback not received")?;
+                if cfg!(silent_broker) && allocated == 3 {
+                    // Stay connected until the timed-out worker has returned, then send its real ID.
+                    let mut release = [0; FRAME];
+                    input.read_exact(&mut release).map_err(|e| e.to_string())?;
+                    assert_eq!(release, frame(RELEASE_LATE, 0, &[]));
+                    assert_eq!(pending, 1);
+                    output
+                        .write_all(&frame(OK, REPLY_PORT, &id.0.to_le_bytes()))
+                        .map_err(|e| e.to_string())?;
+                    assert_eq!(
+                        input.read(&mut [0]).unwrap(),
+                        0,
+                        "unexpected request after timeout"
+                    );
+                    println!("late_reply_sent={} child_pipe_closed=true", id.0);
+                    return Ok(());
+                }
                 payload = Some(id.0.to_le_bytes());
                 pending -= 1;
                 OK
