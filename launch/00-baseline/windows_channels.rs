@@ -1,0 +1,230 @@
+//! Exercise broker-owned logical channels over two pre-created AppContainer pipes.
+#[cfg(servo_relay)]
+mod windows_relay;
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::FromRawHandle;
+use std::process::ExitCode;
+#[cfg(servo_relay)]
+use windows_relay::{broker, exercise};
+
+const MAX: usize = 256;
+const FRAME: usize = 9 + MAX;
+const OK: u8 = 0;
+const UNKNOWN: u8 = 1;
+#[cfg(not(servo_relay))]
+const CLOSED: u8 = 2;
+const TOO_LARGE: u8 = 3;
+const BAD_ID: u8 = 4;
+
+unsafe extern "C" {
+    fn create_channel_pipes(
+        child_rx: *mut isize,
+        child_tx: *mut isize,
+        parent_tx: *mut isize,
+        parent_rx: *mut isize,
+    ) -> i32;
+    fn launch_channel_child(path: *const u16, rx: isize, tx: isize, sandboxed: bool) -> i32;
+    fn check_child(parent: u32, path: *const u16, pipe: usize, reply: usize) -> i32;
+    fn test_pipe(local: bool) -> u32;
+}
+
+fn wide(value: &OsStr) -> Vec<u16> {
+    value.encode_wide().chain([0]).collect()
+}
+
+fn frame(op: u8, id: u32, bytes: &[u8]) -> [u8; FRAME] {
+    assert!(bytes.len() <= MAX);
+    let mut out = [0; FRAME];
+    out[0] = op;
+    out[1..5].copy_from_slice(&id.to_le_bytes());
+    out[5..9].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    out[9..9 + bytes.len()].copy_from_slice(bytes);
+    out
+}
+
+#[cfg(not(servo_relay))]
+fn broker(mut input: File, mut output: File) -> Result<(), String> {
+    let mut channels = std::collections::HashSet::new();
+    let mut next_id = 1u32;
+    loop {
+        let mut request = [0; FRAME];
+        input.read_exact(&mut request).map_err(|e| e.to_string())?;
+        let op = request[0];
+        let id = u32::from_le_bytes(request[1..5].try_into().unwrap());
+        let len = u32::from_le_bytes(request[5..9].try_into().unwrap()) as usize;
+        let mut response = [0; FRAME];
+        let status = match op {
+            1 if len == 0 && id == 0 => {
+                if next_id == 0 {
+                    BAD_ID
+                } else {
+                    response[1..5].copy_from_slice(&next_id.to_le_bytes());
+                    channels.insert(next_id);
+                    next_id += 1;
+                    OK
+                }
+            }
+            2 if len <= MAX => match channels.contains(&id) {
+                false => UNKNOWN,
+                true => {
+                    response[9..9 + len].copy_from_slice(&request[9..9 + len]);
+                    response[5..9].copy_from_slice(&(len as u32).to_le_bytes());
+                    OK
+                }
+            },
+            2 => TOO_LARGE,
+            3 if len == 0 => {
+                if channels.remove(&id) {
+                    CLOSED
+                } else {
+                    UNKNOWN
+                }
+            }
+            255 if id == 0 && len == 0 => {
+                response[0] = OK;
+                output.write_all(&response).map_err(|e| e.to_string())?;
+                return Ok(());
+            }
+            _ => BAD_ID,
+        };
+        response[0] = status;
+        output.write_all(&response).map_err(|e| e.to_string())?;
+    }
+}
+
+fn request(
+    input: &mut File,
+    output: &mut File,
+    op: u8,
+    id: u32,
+    bytes: &[u8],
+    claimed_len: usize,
+) -> [u8; FRAME] {
+    let mut request = frame(op, id, bytes);
+    request[5..9].copy_from_slice(&(claimed_len as u32).to_le_bytes());
+    input.write_all(&request).unwrap();
+    let mut response = [0; FRAME];
+    output.read_exact(&mut response).unwrap();
+    response
+}
+
+fn child(args: &[std::ffi::OsString]) -> u8 {
+    let parent = args[1].to_str().unwrap().parse().unwrap();
+    let marker = wide(&args[2]);
+    let pipe = args[3].to_str().unwrap().parse().unwrap();
+    let reply = args[4].to_str().unwrap().parse().unwrap();
+    // SAFETY: only the two additional IPC-pipe handles are consumed below; this helper consumes its own pipe pair.
+    let sandboxed = args[0] == "--sandbox-child";
+    let expected_permissions = if sandboxed { 20 } else { 10 };
+    let permissions = unsafe { check_child(parent, marker.as_ptr(), pipe, reply) };
+    if permissions != expected_permissions {
+        eprintln!("permissions={permissions} expected={expected_permissions}");
+        return 11;
+    }
+    // SAFETY: test_pipe owns its process-local probe handles and returns only a Win32 status.
+    let (normal, local) = unsafe { (test_pipe(false), test_pipe(true)) };
+    if local != 0 || (!sandboxed && normal != 0) {
+        return 12;
+    }
+    // SAFETY: only the two explicitly inherited pipe handles are adopted, each once.
+    let input =
+        unsafe { File::from_raw_handle(args[6].to_str().unwrap().parse::<usize>().unwrap() as _) };
+    // SAFETY: only the two explicitly inherited pipe handles are adopted, each once.
+    let output =
+        unsafe { File::from_raw_handle(args[5].to_str().unwrap().parse::<usize>().unwrap() as _) };
+    exercise(input, output)
+}
+
+#[cfg(not(servo_relay))]
+fn exercise(mut input: File, mut output: File) -> u8 {
+    let a = request(&mut input, &mut output, 1, 0, &[], 0);
+    let first = u32::from_le_bytes(a[1..5].try_into().unwrap());
+    if a[0] != OK || first == 0 {
+        return 1;
+    }
+    let payload: Vec<_> = (0..MAX).map(|i| (i * 37 + i / 7) as u8).collect();
+    let sent = request(&mut input, &mut output, 2, first, &payload, payload.len());
+    if sent[0] != OK
+        || u32::from_le_bytes(sent[5..9].try_into().unwrap()) as usize != MAX
+        || sent[9..] != payload
+    {
+        return 2;
+    }
+    let oversized = request(&mut input, &mut output, 2, first, &[], MAX + 1);
+    if oversized[0] != TOO_LARGE {
+        return 3;
+    }
+    let still_open = request(&mut input, &mut output, 2, first, b"bounded", 7);
+    if still_open[0] != OK || &still_open[9..16] != b"bounded" {
+        return 4;
+    }
+    if request(&mut input, &mut output, 3, first, &[], 0)[0] != CLOSED {
+        return 5;
+    }
+    if request(&mut input, &mut output, 2, first, b"replay", 6)[0] != UNKNOWN {
+        return 6;
+    }
+    let b = request(&mut input, &mut output, 1, 0, &[], 0);
+    let second = u32::from_le_bytes(b[1..5].try_into().unwrap());
+    if b[0] != OK || second <= first {
+        return 7;
+    }
+    if request(&mut input, &mut output, 2, first, b"stale", 5)[0] != UNKNOWN {
+        return 8;
+    }
+    if request(&mut input, &mut output, 2, u32::MAX, b"unknown", 7)[0] != UNKNOWN {
+        return 9;
+    }
+    let separate = request(&mut input, &mut output, 2, second, b"separate", 8);
+    if separate[0] != OK || &separate[9..17] != b"separate" {
+        return 10;
+    }
+    if request(&mut input, &mut output, 3, second, &[], 0)[0] != CLOSED {
+        return 11;
+    }
+    if request(&mut input, &mut output, 255, 0, &[], 0)[0] != OK {
+        return 12;
+    }
+    0
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 7 && (args[0] == "--child" || args[0] == "--sandbox-child") {
+        return ExitCode::from(child(&args));
+    }
+    assert_eq!(args[0], "--channels");
+    let marker = wide(args[1].as_os_str());
+    #[cfg(servo_relay)]
+    windows_relay::initialize();
+    for sandboxed in [false, true] {
+        let (mut rx, mut tx, mut parent_tx, mut parent_rx) = (0, 0, 0, 0);
+        // SAFETY: C++ initializes four owned pipe handles or closes every partial handle on error.
+        assert_eq!(
+            unsafe { create_channel_pipes(&mut rx, &mut tx, &mut parent_tx, &mut parent_rx) },
+            0
+        );
+        let broker = std::thread::spawn(move || {
+            // SAFETY: these parent-side pipe handles are owned by the broker thread for its full loop.
+            let input = unsafe { File::from_raw_handle(parent_rx as _) };
+            // SAFETY: these parent-side pipe handles are owned by the broker thread for its full loop.
+            let output = unsafe { File::from_raw_handle(parent_tx as _) };
+            broker(input, output)
+        });
+        // SAFETY: the path is NUL-terminated; C++ owns the inherited handles until the bounded child wait ends.
+        let result = unsafe { launch_channel_child(marker.as_ptr(), rx, tx, sandboxed) };
+        println!("sandboxed={sandboxed} child_result={result}");
+        assert_eq!(result, 0);
+        broker.join().unwrap().unwrap();
+        #[cfg(servo_relay)]
+        println!("sandboxed={sandboxed} namespace_relay=ok");
+        #[cfg(not(servo_relay))]
+        println!(
+            "sandboxed={sandboxed} created=2 sent=3 bounded=256B oversize_rejected=true close=true replay_rejected=true unknown_id_rejected=true"
+        );
+    }
+    ExitCode::SUCCESS
+}

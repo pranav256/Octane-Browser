@@ -35,6 +35,7 @@ extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, ui
         return 10;
     if (marker_error == ERROR_ACCESS_DENIED && broker_error == ERROR_ACCESS_DENIED)
         return 20;
+    std::printf("marker_access=%lu broker_access=%lu\n", marker_error, broker_error);
     return 2;
 }
 
@@ -57,7 +58,7 @@ extern "C" DWORD test_pipe(bool local)
     return error;
 }
 
-extern "C" int launch_child(const wchar_t *path, const wchar_t *endpoint, bool sandboxed)
+static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, HANDLE rx, HANDLE tx)
 {
     wchar_t executable[MAX_PATH];
     DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
@@ -81,7 +82,8 @@ extern "C" int launch_child(const wchar_t *path, const wchar_t *endpoint, bool s
         CloseHandle(input);
         return 4;
     }
-    HANDLE allowed[] = {input, writer};
+    HANDLE allowed[] = {input, writer, rx, tx};
+    const size_t allowed_bytes = rx ? sizeof(allowed) : 2 * sizeof(HANDLE);
     const std::wstring command = L"\"" + std::wstring(executable) +
                                  (sandboxed ? L"\" --sandbox-child " : L"\" --child ") +
                                  std::to_wstring(GetCurrentProcessId()) + L" \"" + path + L"\" " +
@@ -154,7 +156,7 @@ extern "C" int launch_child(const wchar_t *path, const wchar_t *endpoint, bool s
     if (bytes && InitializeProcThreadAttributeList(sandbox.lpAttributeList, attributes, 0, &bytes))
     {
         if (UpdateProcThreadAttribute(sandbox.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, allowed,
-                                      sizeof(allowed), nullptr, nullptr) &&
+                                      allowed_bytes, nullptr, nullptr) &&
             (!sandboxed ||
              UpdateProcThreadAttribute(sandbox.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
                                        &capabilities, sizeof(capabilities), nullptr, nullptr)))
@@ -179,4 +181,42 @@ extern "C" int launch_child(const wchar_t *path, const wchar_t *endpoint, bool s
             return 6;
     }
     return static_cast<int>(code);
+}
+
+extern "C" int launch_child(const wchar_t *path, const wchar_t *endpoint, bool sandboxed)
+{
+    return launch(path, endpoint, sandboxed, nullptr, nullptr);
+}
+
+extern "C" int create_channel_pipes(HANDLE *child_rx, HANDLE *child_tx, HANDLE *parent_tx, HANDLE *parent_rx)
+{
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    if (!CreatePipe(child_rx, parent_tx, &inherit, 0))
+        return 1;
+    if (!CreatePipe(parent_rx, child_tx, &inherit, 0))
+    {
+        CloseHandle(*child_rx);
+        CloseHandle(*parent_tx);
+        return 2;
+    }
+    if (!SetHandleInformation(*parent_tx, HANDLE_FLAG_INHERIT, 0) ||
+        !SetHandleInformation(*parent_rx, HANDLE_FLAG_INHERIT, 0))
+    {
+        CloseHandle(*child_rx);
+        CloseHandle(*child_tx);
+        CloseHandle(*parent_tx);
+        CloseHandle(*parent_rx);
+        return 3;
+    }
+    return 0;
+}
+
+extern "C" int launch_channel_child(const wchar_t *path, HANDLE rx, HANDLE tx, bool sandboxed)
+{
+    const auto endpoints = std::to_wstring(reinterpret_cast<uintptr_t>(rx)) + L" " +
+                           std::to_wstring(reinterpret_cast<uintptr_t>(tx));
+    const int result = launch(path, endpoints.c_str(), sandboxed, rx, tx);
+    CloseHandle(rx);
+    CloseHandle(tx);
+    return result;
 }

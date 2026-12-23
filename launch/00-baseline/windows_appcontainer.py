@@ -2,6 +2,8 @@
 
 Use the same Rust toolchain as the fork build. Exit 1 means the IPC round trip
 failed, even if the separate inherited pipe and containment checks passed.
+Use --channels instead of an rlib to test the standalone broker ID protocol.
+Use --relay <fork debug/deps> for the broker-local Servo namespace relay.
 """
 
 import csv
@@ -13,18 +15,35 @@ import tempfile
 
 
 def run(*args: str | Path) -> str:
-    return subprocess.check_output(args, text=True, timeout=60).strip()
+    try:
+        return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=60).strip()
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(error.output) from error
 
 
 def main() -> int:
     source = Path(__file__).resolve()
-    ipc = Path(sys.argv[1]).resolve(strict=True)
-    if not ipc.match("libipc_channel-*.rlib"):
-        raise ValueError("Pass the exact ipc-channel rlib from the Servo build")
+    channels = sys.argv[1] in ("--channels", "--relay")
+    if channels:
+        probe = source.with_name("windows_channels.rs")
+        dependencies = []
+        if sys.argv[1] == "--relay":
+            deps = Path(sys.argv[2]).resolve(strict=True)
+            dependencies = ["--cfg", "servo_relay", "-L", f"dependency={deps}"]
+            for name in ("servo_base", "servo_config"):
+                lib, = deps.glob(f"lib{name}-*.rlib")
+                print(lib.name, hashlib.sha256(lib.read_bytes()).hexdigest(), flush=True)
+                dependencies.extend(["--extern", f"{name}={lib}"])
+    else:
+        probe = source.with_suffix(".rs")
+        ipc = Path(sys.argv[1]).resolve(strict=True)
+        if not ipc.match("libipc_channel-*.rlib"):
+            raise ValueError("Pass the exact ipc-channel rlib from the Servo build")
+        dependencies = ["-L", f"dependency={ipc.parent}", "--extern", f"ipc_channel={ipc}"]
     owner = next(csv.reader([run("whoami.exe", "/user", "/fo", "csv", "/nh")]))[1]
     if not owner.startswith("S-1-"):
         raise ValueError("Unexpected user SID")
-    print(run("rustc", "-V"), ipc.name, flush=True)
+    print(run("rustc", "-V"), probe.name if channels else ipc.name, flush=True)
     with tempfile.TemporaryDirectory(prefix="octane-appcontainer-") as folder:
         root = Path(folder)
         obj = root / "launcher.obj"
@@ -33,15 +52,15 @@ def main() -> int:
         marker.write_text("private fixture", encoding="utf-8")
         run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
             "/c", source.with_suffix(".cpp"), f"/Fo{obj}")
-        run("rustc", "--edition=2024", "-Dwarnings", source.with_suffix(".rs"),
-            "-L", f"dependency={ipc.parent}", "--extern", f"ipc_channel={ipc}",
+        run("rustc", "--edition=2024", "-Dwarnings", probe, *dependencies,
             "-C", "linker=lld-link.exe", "-C", f"link-arg={obj}",
             "-l", "userenv", "-l", "advapi32", "-o", exe)
         print("binary_sha256=" + hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
         # Only the disposable executable is readable by the container, not the marker.
         run("icacls.exe", exe, "/grant:r", "*S-1-15-2-1:(RX)")
         run("icacls.exe", marker, "/grant:r", f"*{owner}:(F)", "/inheritance:r")
-        return subprocess.run([exe, marker], cwd=root, timeout=30).returncode
+        args = [exe, "--channels", marker] if channels else [exe, marker]
+        return subprocess.run(args, cwd=root, timeout=30).returncode
 
 
 if __name__ == "__main__":
