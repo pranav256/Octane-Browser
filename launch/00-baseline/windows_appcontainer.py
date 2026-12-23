@@ -6,6 +6,8 @@ Use --channels instead of an rlib to test the standalone broker ID protocol.
 Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib]
 for the local-channel relay or multiprocess broker provider, respectively.
 Use --silent with the same libraries to hold a worker reply past its deadline.
+Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
+to isolate creation of Servo's initial typed channel, without starting a renderer.
 Pass exact hashed rlib paths when the build directory contains multiple versions.
 """
 
@@ -51,10 +53,18 @@ def main() -> int:
                 dependencies.extend(["--extern", f"{name}={lib}"])
     else:
         probe = source.with_suffix(".rs")
-        ipc = Path(sys.argv[1]).resolve(strict=True)
+        content = sys.argv[1] == "--content-channel"
+        ipc = Path(sys.argv[2 if content else 1]).resolve(strict=True)
         if not ipc.match("libipc_channel-*.rlib"):
             raise ValueError("Pass the exact ipc-channel rlib from the Servo build")
         dependencies = ["-L", f"dependency={ipc.parent}", "--extern", f"ipc_channel={ipc}"]
+        if content:
+            constellation = Path(sys.argv[3]).resolve(strict=True)
+            if constellation.parent != ipc.parent or not constellation.match("libservo_constellation-*.rlib"):
+                raise ValueError("Pass the matching servo_constellation rlib from the same build")
+            dependencies.extend(["--cfg", "content_channel", "--extern", f"servo_constellation={constellation}"])
+            for folder in sys.argv[4:]:
+                dependencies.extend(["-L", f"native={Path(folder).resolve(strict=True)}"])
     owner = next(csv.reader([run("whoami.exe", "/user", "/fo", "csv", "/nh")]))[1]
     if not owner.startswith("S-1-"):
         raise ValueError("Unexpected user SID")

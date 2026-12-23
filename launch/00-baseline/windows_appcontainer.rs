@@ -2,9 +2,12 @@
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
+#[cfg(not(content_channel))]
 use std::time::Duration;
 
-use ipc_channel::ipc::{self, IpcOneShotServer, IpcSender};
+use ipc_channel::ipc;
+#[cfg(not(content_channel))]
+use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 
 unsafe extern "C" {
     fn launch_child(path: *const u16, endpoint: *const u16, sandboxed: bool) -> i32;
@@ -33,6 +36,23 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     if local != 0 || (!sandboxed && normal != 0) {
         return 2;
     }
+    #[cfg(content_channel)]
+    {
+        // The first operation in run_content_process, before connecting to the parent.
+        return match ipc::channel::<servo_constellation::UnprivilegedContent>() {
+            Ok(_) => 0,
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => 35,
+            // The Windows binding can surface E_ACCESSDENIED instead of Win32 error 5.
+            Err(error) if error.raw_os_error() == Some(0x80070005_u32 as i32) => 36,
+            Err(_) => 30,
+        };
+    }
+    #[cfg(not(content_channel))]
+    bootstrap(args, normal)
+}
+
+#[cfg(not(content_channel))]
+fn bootstrap(args: &[std::ffi::OsString], normal: u32) -> u8 {
     let Ok((sender, receiver)) = ipc::channel::<u8>() else {
         return if normal == 5 { 34 } else { 30 };
     };
@@ -56,9 +76,13 @@ fn main() -> ExitCode {
     assert_eq!(args.len(), 1, "expected the private marker path");
     let marker = wide(&args[0]);
     for sandboxed in [false, true] {
+        #[cfg(not(content_channel))]
         let (server, name) = IpcOneShotServer::<IpcSender<u8>>::new().unwrap();
+        #[cfg(content_channel)]
+        let name = "create-only";
         let endpoint = wide(OsStr::new(&name));
         // accept() has no timeout. The parent exits after the bounded child wait, even on failure.
+        #[cfg(not(content_channel))]
         std::thread::spawn(move || {
             if let Ok((_, reply)) = server.accept() {
                 let _ = reply.send(42);
@@ -67,16 +91,21 @@ fn main() -> ExitCode {
         // SAFETY: both UTF-16 strings are NUL-terminated and live until the child exits.
         let code = unsafe { launch_child(marker.as_ptr(), endpoint.as_ptr(), sandboxed) };
         let stage = match code {
+            #[cfg(content_channel)]
+            0 => "unprivileged_content_channel_created",
+            #[cfg(not(content_channel))]
             0 => "round_trip_complete",
             30 => "create_channel_failed",
             31 => "connect_failed",
             32 => "send_channel_failed",
             33 => "receive_failed",
             34 => "create_channel_failed ordinary_pipe=access_denied",
+            35 => "unprivileged_content_channel_failed permission_denied",
+            36 => "unprivileged_content_channel_failed hresult=0x80070005",
             _ => "fixture_failed",
         };
         println!("sandboxed={sandboxed} ipc={stage}");
-        if matches!(code, 0 | 30..=34) {
+        if matches!(code, 0 | 30..=36) {
             println!("inherited_round_trip=ok marker_and_broker_checks=ok local_pipe=ok");
         }
         if code != 0 {
