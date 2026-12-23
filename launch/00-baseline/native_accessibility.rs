@@ -42,10 +42,119 @@ fn main() {
             servo::run_content_process(token.clone(), servo::ContentProcessParameters::default());
         }
         [] => {
-            verify_link(ARIA_LINK, true);
-            println!("Verified Continue → Confirmed");
+            verify_stale_link();
         }
         _ => panic!("unexpected probe arguments"),
+    }
+}
+
+#[cfg(not(test))]
+fn verify_stale_link() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
+    context.make_current().unwrap();
+    let servo = ServoBuilder::default()
+        .opts(servo::Opts {
+            multiprocess: true,
+            ..servo::Opts::default()
+        })
+        .preferences(Preferences {
+            accessibility_enabled: true,
+            ..Preferences::default()
+        })
+        .build();
+    let updates = Rc::new(Updates::default());
+    let first =
+        Url::parse("data:text/html,<a aria-label='Continue' href='data:text/html,Wrong'>Next</a>")
+            .unwrap();
+    let replacement = Url::parse(
+        "data:text/html,<a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>",
+    )
+    .unwrap();
+    let view = WebViewBuilder::new(&servo, context)
+        .delegate(updates.clone())
+        .url(first.clone())
+        .build();
+    view.set_accessibility_active(true);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut stale = None;
+    while stale.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "initial accessible link timed out"
+        );
+        servo.spin_event_loop();
+        for update in updates.0.take() {
+            if let Some((target_node, node)) = update
+                .nodes
+                .into_iter()
+                .find(|(_, node)| node.role() == Role::Link && node.label() == Some("Continue"))
+            {
+                stale = Some(ActionRequest {
+                    action: Action::Click,
+                    target_tree: update.tree_id,
+                    target_node,
+                    data: None,
+                });
+            }
+        }
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+
+    view.load(replacement.clone());
+    let mut fresh = None;
+    while fresh.is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "replacement accessible link timed out"
+        );
+        servo.spin_event_loop();
+        for update in updates.0.take() {
+            if view.url().as_ref() == Some(&replacement)
+                && let Some((target_node, node)) = update
+                    .nodes
+                    .into_iter()
+                    .find(|(_, node)| node.role() == Role::Link && node.label() == Some("Continue"))
+            {
+                fresh = Some(ActionRequest {
+                    action: Action::Click,
+                    target_tree: update.tree_id,
+                    target_node,
+                    data: None,
+                });
+            }
+        }
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+
+    servo.forward_accessibility_action(stale.unwrap());
+    let stale_deadline = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < stale_deadline {
+        servo.spin_event_loop();
+        assert_eq!(
+            view.url().as_ref(),
+            Some(&replacement),
+            "stale target activated a replacement control"
+        );
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+    servo.forward_accessibility_action(fresh.unwrap());
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "fresh accessible target timed out"
+        );
+        servo.spin_event_loop();
+        if view
+            .url()
+            .as_ref()
+            .is_some_and(|url| url.as_str() == "data:text/html,Confirmed")
+        {
+            println!("Stale target rejected; fresh Continue activated");
+            return;
+        }
+        std::thread::park_timeout(Duration::from_millis(2));
     }
 }
 
