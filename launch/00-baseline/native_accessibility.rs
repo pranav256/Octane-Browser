@@ -21,20 +21,43 @@ impl WebViewDelegate for Updates {
 
 #[test]
 fn locate_named_link_and_verify_navigation_without_script() {
-    verify_link("<a href='data:text/html,Confirmed'>Continue</a>");
+    verify_link("<a href='data:text/html,Confirmed'>Continue</a>", false);
 }
+
+const ARIA_LINK: &str = "<a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>";
 
 #[test]
 #[ignore = "Servo 0.9.0 exposes Next instead of Continue; recheck on fork integration (#50512)"]
 fn aria_label_overrides_link_text() {
-    verify_link("<a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>");
+    verify_link(ARIA_LINK, false);
 }
 
-fn verify_link(link: &str) {
+// Build without libtest against the fork so Servo can relaunch this executable as a renderer.
+#[cfg(not(test))]
+fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [flag, token] if flag == "--content-process" => {
+            eprintln!("content process {}", std::process::id());
+            servo::run_content_process(token.clone(), servo::ContentProcessParameters::default());
+        }
+        [] => {
+            verify_link(ARIA_LINK, true);
+            println!("Verified Continue → Confirmed");
+        }
+        _ => panic!("unexpected probe arguments"),
+    }
+}
+
+fn verify_link(link: &str, multiprocess: bool) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
     let servo = ServoBuilder::default()
+        .opts(servo::Opts {
+            multiprocess,
+            ..servo::Opts::default()
+        })
         .preferences(Preferences {
             accessibility_enabled: true,
             ..Preferences::default()
