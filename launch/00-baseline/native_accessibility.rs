@@ -41,9 +41,8 @@ fn main() {
             eprintln!("content process {}", std::process::id());
             servo::run_content_process(token.clone(), servo::ContentProcessParameters::default());
         }
-        [] => {
-            verify_stale_link();
-        }
+        [] => verify_stale_link(),
+        [flag] if flag == "--aria-link" => verify_link(ARIA_LINK, true),
         _ => panic!("unexpected probe arguments"),
     }
 }
@@ -91,6 +90,7 @@ fn verify_stale_link() {
                 .into_iter()
                 .find(|(_, node)| node.role() == Role::Link && node.label() == Some("Continue"))
             {
+                assert!(node.supports_action(Action::Click));
                 stale = Some(ActionRequest {
                     action: Action::Click,
                     target_tree: update.tree_id,
@@ -117,6 +117,7 @@ fn verify_stale_link() {
                     .into_iter()
                     .find(|(_, node)| node.role() == Role::Link && node.label() == Some("Continue"))
             {
+                assert!(node.supports_action(Action::Click));
                 fresh = Some(ActionRequest {
                     action: Action::Click,
                     target_tree: update.tree_id,
