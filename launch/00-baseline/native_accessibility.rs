@@ -159,6 +159,16 @@ fn verify_stale_link() {
 }
 
 fn verify_link(link: &str, multiprocess: bool) {
+    verify_link_with(link, multiprocess, |servo, _, action| {
+        servo.forward_accessibility_action(action);
+    });
+}
+
+pub(crate) fn verify_link_with(
+    link: &str,
+    multiprocess: bool,
+    dispatch: impl FnOnce(&servo::Servo, &WebView, ActionRequest),
+) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
@@ -184,22 +194,26 @@ fn verify_link(link: &str, multiprocess: bool) {
     view.set_accessibility_active(true);
 
     let deadline = Instant::now() + Duration::from_secs(15);
-    let mut clicked = false;
+    let mut dispatch = Some(dispatch);
     loop {
+        let clicked = dispatch.is_none();
         assert!(Instant::now() < deadline, "timed out; clicked={clicked}");
         servo.spin_event_loop();
         for update in updates.0.take() {
             for (id, node) in update.nodes {
-                if !clicked && node.role() == Role::Link && node.label() == Some("Continue") {
+                if dispatch.is_some()
+                    && node.role() == Role::Link
+                    && node.label() == Some("Continue")
+                {
                     assert_eq!(view.url().as_ref(), Some(&start));
                     assert!(node.supports_action(Action::Click));
-                    servo.forward_accessibility_action(ActionRequest {
+                    let click = ActionRequest {
                         action: Action::Click,
                         target_tree: update.tree_id,
                         target_node: id,
                         data: None,
-                    });
-                    clicked = true;
+                    };
+                    dispatch.take().unwrap()(&servo, &view, click);
                 } else if clicked
                     && node.role() == Role::TextRun
                     && node.value() == Some("Confirmed")
