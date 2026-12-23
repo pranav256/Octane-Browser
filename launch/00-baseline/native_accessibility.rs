@@ -43,8 +43,131 @@ fn main() {
         }
         [] => verify_stale_link(),
         [flag] if flag == "--aria-link" => verify_link(ARIA_LINK, true),
+        [flag] if flag == "--text-entry" => verify_text_entry(),
         _ => panic!("unexpected probe arguments"),
     }
+}
+
+#[cfg(not(test))]
+fn verify_text_entry() {
+    use servo::{InputEvent, Key, KeyState, KeyboardEvent, NamedKey};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let start = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let expected = start.join("submit?other=&q=octane").unwrap();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
+    context.make_current().unwrap();
+    let servo = ServoBuilder::default()
+        .opts(servo::Opts {
+            multiprocess: true,
+            ..servo::Opts::default()
+        })
+        .preferences(Preferences {
+            accessibility_enabled: true,
+            ..Preferences::default()
+        })
+        .build();
+    let updates = Rc::new(Updates::default());
+    let view = WebViewBuilder::new(&servo, context)
+        .delegate(updates.clone())
+        .url(start.clone())
+        .build();
+    view.set_accessibility_active(true);
+    let mut target = None;
+    let mut typed = false;
+    let mut submitted = false;
+    let mut disabled_verified = false;
+    let mut read_only_verified = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline {
+        servo.spin_event_loop();
+        if let Ok((mut stream, _)) = listener.accept() {
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut lines = BufReader::new(&stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = match request.split_whitespace().nth(1).unwrap() {
+                "/" => {
+                    "<!doctype html><form action='/submit'><input name=other aria-label='Other'><input type=text name=q aria-label='Query'><input disabled aria-label='Locked'><input readonly aria-label='Read only'><input type=submit></form>"
+                }
+                "/favicon.ico" => "",
+                path => {
+                    assert!(typed && !submitted);
+                    assert_eq!(path, "/submit?other=&q=octane");
+                    submitted = true;
+                    "<!doctype html>Confirmed"
+                }
+            };
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+        }
+        for update in updates.0.take() {
+            if !typed && target == Some((update.tree_id, update.focus)) {
+                assert_eq!(view.url().as_ref(), Some(&start));
+                typed = true;
+                for key in "octane"
+                    .chars()
+                    .map(|c| Key::Character(c.to_string()))
+                    .chain([Key::Named(NamedKey::Enter)])
+                {
+                    for state in [KeyState::Down, KeyState::Up] {
+                        view.notify_input_event(InputEvent::Keyboard(
+                            KeyboardEvent::from_state_and_key(state, key.clone()),
+                        ));
+                    }
+                }
+            }
+            for (id, node) in update.nodes {
+                if node.role() == Role::TextInput && node.label() == Some("Locked") {
+                    assert!(node.is_disabled());
+                    disabled_verified = true;
+                } else if node.role() == Role::TextInput && node.label() == Some("Read only") {
+                    assert!(node.is_read_only());
+                    read_only_verified = true;
+                }
+                if target.is_none()
+                    && node.role() == Role::TextInput
+                    && node.label() == Some("Query")
+                {
+                    assert!(
+                        node.supports_action(Action::Focus)
+                            && !node.is_disabled()
+                            && !node.is_read_only()
+                    );
+                    target = Some((update.tree_id, id));
+                    servo.forward_accessibility_action(ActionRequest {
+                        action: Action::Focus,
+                        target_tree: update.tree_id,
+                        target_node: id,
+                        data: None,
+                    });
+                } else if submitted
+                    && node.role() == Role::TextRun
+                    && node.value() == Some("Confirmed")
+                {
+                    assert_eq!(view.url().as_ref(), Some(&expected));
+                    assert!(disabled_verified && read_only_verified);
+                    println!("Query focused; GET /submit?other=&q=octane; Confirmed");
+                    return;
+                }
+            }
+        }
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+    panic!(
+        "text entry timed out: located={} focused={typed} submitted={submitted}",
+        target.is_some()
+    );
 }
 
 #[cfg(not(test))]
