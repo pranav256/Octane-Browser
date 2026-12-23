@@ -218,7 +218,16 @@ fn main() -> ExitCode {
         let result = unsafe { launch_channel_child(marker.as_ptr(), rx, tx, sandboxed) };
         println!("sandboxed={sandboxed} child_result={result}");
         assert_eq!(result, 0);
-        broker.join().unwrap().unwrap();
+        let broker_result = broker.join().unwrap();
+        if sandboxed {
+            assert_eq!(
+                broker_result.unwrap_err(),
+                "child disconnected with 1 pending replies"
+            );
+            println!("child_disconnect=true pending_reply_drained=true broker_joined=true");
+        } else {
+            broker_result.unwrap();
+        }
         #[cfg(servo_relay)]
         println!("sandboxed={sandboxed} namespace_relay=ok");
         #[cfg(not(servo_relay))]

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use servo_base::generic_channel::{self, GenericCallback, ReceiveError, TryReceiveError};
-use servo_base::id::{PipelineNamespaceId, PipelineNamespaceRequest};
+use servo_base::id::{PipelineNamespaceAllocator, PipelineNamespaceRequest};
 use servo_config::opts::{self, Opts};
 
 use super::{BAD_ID, FRAME, MAX, OK, TOO_LARGE, UNKNOWN, frame, request};
@@ -31,6 +31,10 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
         let reply = request(&mut tx, &mut rx, op, port, &[], length);
         assert_eq!(reply, frame(status, port, bytes), "op={op} port={port}");
     };
+    if std::env::args_os().any(|arg| arg == "--sandbox-child") {
+        check(ALLOCATE, REQUEST_PORT, 0, OK, &[]);
+        return 0;
+    }
     check(ALLOCATE, REPLY_PORT, 0, UNKNOWN, &[]);
     check(RECEIVE, REQUEST_PORT, 0, UNKNOWN, &[]);
     check(ALLOCATE, 99, 0, UNKNOWN, &[]);
@@ -54,13 +58,29 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
 
 pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
     let (requests, service) = generic_channel::channel::<PipelineNamespaceRequest>().unwrap();
-    let (sender, replies) = generic_channel::channel::<PipelineNamespaceId>().unwrap();
-    let (callback, queue) = GenericCallback::<PipelineNamespaceId>::new_blocking().unwrap();
+    let (sender, replies) = generic_channel::channel().unwrap();
+    let (callback, queue) = GenericCallback::new_blocking().unwrap();
+    let allocator = PipelineNamespaceAllocator::default();
     let mut pending = 0;
     let mut allocated = 0;
     loop {
         let mut command = [0; FRAME];
-        input.read_exact(&mut command).map_err(|e| e.to_string())?;
+        if let Err(error) = input.read_exact(&mut command) {
+            if error.kind() != std::io::ErrorKind::UnexpectedEof {
+                return Err(error.to_string());
+            }
+            drop(callback);
+            for _ in 0..pending {
+                queue
+                    .try_recv_timeout(WAIT)
+                    .map_err(|_| "pending reply did not drain")?;
+            }
+            assert!(matches!(
+                queue.try_recv_timeout(WAIT),
+                Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected))
+            ));
+            return Err(format!("child disconnected with {pending} pending replies"));
+        }
         let port = u32::from_le_bytes(command[1..5].try_into().unwrap());
         let len = u32::from_le_bytes(command[5..9].try_into().unwrap()) as usize;
         let mut payload = None;
@@ -70,14 +90,14 @@ pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
             (ALLOCATE, REQUEST_PORT) if pending == 2 => FULL,
             (ALLOCATE, REQUEST_PORT) if allocated == 3 => EXHAUSTED,
             (ALLOCATE, REQUEST_PORT) => {
-                // Model the constellation's response, including the serialized reply sender.
                 requests
-                    .send(PipelineNamespaceRequest(sender.clone()))
+                    .send(servo_base::id::PipelineNamespaceRequest(sender.clone()))
                     .unwrap();
-                let PipelineNamespaceRequest(reply) = service
-                    .try_recv_timeout(WAIT)
-                    .map_err(|_| "namespace request not received")?;
-                reply.send(PipelineNamespaceId(2 + allocated)).unwrap();
+                allocator.handle_request(
+                    service
+                        .try_recv_timeout(WAIT)
+                        .map_err(|_| "namespace request not received")?,
+                );
                 callback
                     .send(
                         replies

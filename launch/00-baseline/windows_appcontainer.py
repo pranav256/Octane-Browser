@@ -29,9 +29,26 @@ def main() -> int:
         dependencies = []
         if sys.argv[1] == "--relay":
             deps = Path(sys.argv[2]).resolve(strict=True)
+            configs = list(deps.glob("libservo_config-*.rlib"))
+            if len(sys.argv) > 3:
+                config = Path(sys.argv[3]).resolve(strict=True)
+            elif len(configs) == 1:
+                config = configs[0]
+            else:
+                raise ValueError("Pass a servo_config rlib from the Servo debug/deps directory")
+            if (
+                config.parent != deps
+                or not config.name.startswith("libservo_config-")
+                or config.suffix != ".rlib"
+            ):
+                raise ValueError(
+                    "Pass one servo_config rlib from the Servo debug/deps directory"
+                )
             dependencies = ["--cfg", "servo_relay", "-L", f"dependency={deps}"]
-            for name in ("servo_base", "servo_config"):
-                lib, = deps.glob(f"lib{name}-*.rlib")
+            for name, lib in (
+                ("servo_base", next(deps.glob("libservo_base-*.rlib"))),
+                ("servo_config", config),
+            ):
                 print(lib.name, hashlib.sha256(lib.read_bytes()).hexdigest(), flush=True)
                 dependencies.extend(["--extern", f"{name}={lib}"])
     else:
