@@ -2,22 +2,47 @@
 #[path = "../../servo/ports/servoshell/desktop/accelerated_gl_media.rs"]
 mod accelerated_gl_media;
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use media::{GlContext, NativeDisplay, PlayerGLContext, WindowGLContext};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use servo::accesskit::{Role, TreeUpdate};
 use servo::{
-    LoadStatus, Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext,
-    WebViewBuilder, WindowRenderingContext,
+    LoadStatus, Opts, Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext,
+    WebView, WebViewBuilder, WebViewDelegate, WindowRenderingContext,
 };
 use winit::{event_loop::EventLoop, window::Window};
 
+#[derive(Default)]
+struct Ready(Cell<bool>);
+
+impl WebViewDelegate for Ready {
+    fn notify_accessibility_tree_update(&self, _: WebView, update: TreeUpdate) {
+        if update
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == Role::TextRun && node.value() == Some("Ready"))
+        {
+            self.0.set(true);
+        }
+    }
+}
+
 fn main() {
-    let mode = std::env::args()
-        .nth(1)
-        .expect("software, window or servoshell");
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let (mode, multiprocess) = match args.as_slice() {
+        [flag, token] if flag == "--content-process" => {
+            eprintln!("content process {}", std::process::id());
+            servo::run_content_process(token.clone(), servo::ContentProcessParameters::default());
+            return;
+        }
+        [mode] => (mode, false),
+        [mode, flag] if mode == "servoshell" && flag == "--multiprocess" => (mode, true),
+        _ => panic!("expected software, window or servoshell [--multiprocess]"),
+    };
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let size = PhysicalSize::new(640, 480);
     let event_loop;
@@ -48,22 +73,42 @@ fn main() {
         _ => panic!("unknown mode"),
     };
     context.make_current().unwrap();
-    let prefs = Preferences::default();
+    let prefs = Preferences {
+        accessibility_enabled: multiprocess,
+        ..Preferences::default()
+    };
     assert!(!prefs.media_glvideo_enabled);
-    let servo = ServoBuilder::default().preferences(prefs).build();
+    let servo = ServoBuilder::default()
+        .opts(Opts {
+            multiprocess,
+            ..Opts::default()
+        })
+        .preferences(prefs)
+        .build();
     let before = WindowGLContext::get();
     let url = url::Url::parse("data:text/html,Ready").unwrap();
+    let ready = Rc::new(Ready::default());
     let view = WebViewBuilder::new(&servo, context)
+        .delegate(ready.clone())
         .url(url.clone())
         .build();
+    if multiprocess {
+        view.set_accessibility_active(true);
+    }
     let deadline = Instant::now() + Duration::from_secs(15);
-    while view.load_status() != LoadStatus::Complete || view.url().as_ref() != Some(&url) {
+    while view.load_status() != LoadStatus::Complete
+        || view.url().as_ref() != Some(&url)
+        || (multiprocess && !ready.0.get())
+    {
         assert!(Instant::now() < deadline, "local navigation timed out");
         servo.spin_event_loop();
         std::thread::park_timeout(Duration::from_millis(2));
     }
+    if multiprocess {
+        println!("multiprocess=true sandboxed=false accessible_text=Ready");
+    }
 
-    // Inspect the same source as InitialScriptState, without transferring or logging addresses.
+    // Inspect the embedder's original context, not the child's serialized copy.
     let after = WindowGLContext::get();
     for snapshot in [&before, &after] {
         assert!(snapshot.glplayer_thread_sender.is_none());
