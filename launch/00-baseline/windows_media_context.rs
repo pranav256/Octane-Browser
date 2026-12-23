@@ -1,0 +1,93 @@
+//! Fork-only probe. Run each mode in a fresh process; WindowGLContext is global.
+#[path = "../../servo/ports/servoshell/desktop/accelerated_gl_media.rs"]
+mod accelerated_gl_media;
+
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use dpi::PhysicalSize;
+use media::{GlContext, NativeDisplay, PlayerGLContext, WindowGLContext};
+use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use servo::{
+    LoadStatus, Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext,
+    WebViewBuilder, WindowRenderingContext,
+};
+use winit::{event_loop::EventLoop, window::Window};
+
+fn main() {
+    let mode = std::env::args()
+        .nth(1)
+        .expect("software, window or servoshell");
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let size = PhysicalSize::new(640, 480);
+    let event_loop;
+    let window;
+    let context: Rc<dyn RenderingContext> = match mode.as_str() {
+        "software" => Rc::new(SoftwareRenderingContext::new(size).unwrap()),
+        "window" | "servoshell" => {
+            event_loop = EventLoop::new().unwrap();
+            let attributes = Window::default_attributes()
+                .with_visible(false)
+                .with_inner_size(size);
+            // This Windows probe needs a hidden HWND, not a second application event loop.
+            #[allow(deprecated)]
+            let hidden = event_loop.create_window(attributes).unwrap();
+            window = hidden;
+            let context = WindowRenderingContext::new(
+                event_loop.display_handle().unwrap(),
+                window.window_handle().unwrap(),
+                window.inner_size(),
+            )
+            .unwrap();
+            if mode == "servoshell" {
+                let (device, gl) = context.surfman_details();
+                accelerated_gl_media::setup_gl_accelerated_media(device, gl);
+            }
+            Rc::new(context)
+        }
+        _ => panic!("unknown mode"),
+    };
+    context.make_current().unwrap();
+    let prefs = Preferences::default();
+    assert!(!prefs.media_glvideo_enabled);
+    let servo = ServoBuilder::default().preferences(prefs).build();
+    let before = WindowGLContext::get();
+    let url = url::Url::parse("data:text/html,Ready").unwrap();
+    let view = WebViewBuilder::new(&servo, context)
+        .url(url.clone())
+        .build();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while view.load_status() != LoadStatus::Complete || view.url().as_ref() != Some(&url) {
+        assert!(Instant::now() < deadline, "local navigation timed out");
+        servo.spin_event_loop();
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+
+    // Inspect the same source as InitialScriptState, without transferring or logging addresses.
+    let after = WindowGLContext::get();
+    for snapshot in [&before, &after] {
+        assert!(snapshot.glplayer_thread_sender.is_none());
+        assert!(matches!(snapshot.get_gl_context(), GlContext::Unknown));
+        assert!(matches!(
+            snapshot.get_native_display(),
+            NativeDisplay::Unknown
+        ));
+    }
+    let encoded = postcard::to_stdvec(&after).unwrap();
+    assert_eq!(postcard::to_stdvec(&before).unwrap(), encoded);
+    let decoded: WindowGLContext = postcard::from_bytes(&encoded).unwrap();
+    let egl_context = matches!(decoded.context, GlContext::Egl(value) if value != 0);
+    let egl_display = matches!(decoded.display, NativeDisplay::Egl(value) if value != 0);
+    println!(
+        "mode={mode} loaded=true glvideo=false sender=false egl_context={egl_context} egl_display={egl_display} bytes={}",
+        encoded.len()
+    );
+    if mode == "servoshell" {
+        assert!(egl_context && egl_display);
+    } else {
+        assert_eq!(
+            encoded,
+            postcard::to_stdvec(&WindowGLContext::inactive()).unwrap()
+        );
+    }
+}
