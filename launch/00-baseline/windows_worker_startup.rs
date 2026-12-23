@@ -28,10 +28,22 @@ use windows_namespace_pipe::{
 
 const MODE: &str = "OCTANE_WORKER_PROBE";
 const REJECTION: &str = "script namespace broker not configured: NotConnected";
-static BROKER: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+static BROKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
-fn fails_second_worker(mode: &str) -> bool {
-    matches!(mode, "disconnect" | "silent")
+fn disconnect_at(mode: &str) -> Option<usize> {
+    match mode {
+        "shared-manager-disconnect" => Some(0),
+        "disconnect" | "shared-disconnect" => Some(1),
+        _ => None,
+    }
+}
+
+fn expects_worker_error(mode: &str) -> bool {
+    mode == "silent" || disconnect_at(mode).is_some()
+}
+
+fn uses_broker(mode: &str) -> bool {
+    matches!(mode, "broker" | "shared-broker") || expects_worker_error(mode)
 }
 
 fn open_broker(
@@ -40,17 +52,25 @@ fn open_broker(
     let (mut input, tx) = io::pipe()?;
     let (rx, mut output) = io::pipe()?;
     let mode = std::env::var(MODE).unwrap();
-    let mut slot = BROKER.lock().unwrap();
-    assert!(slot.is_none());
-    *slot = Some(std::thread::Builder::new().spawn(move || {
-        let (reply, ids) = generic_channel::channel().unwrap();
+    let mut brokers = BROKERS.lock().unwrap();
+    let page_only = mode.starts_with("shared-") && brokers.is_empty();
+    brokers.push(std::thread::Builder::new().spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
+        if page_only {
+            // The document hosts no dedicated workers. Only its SharedWorker process allocates.
+            assert_eq!(
+                wait_for_frame(&input, deadline).unwrap_err().kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            return;
+        }
+        let (reply, ids) = generic_channel::channel().unwrap();
         for index in 0..2 {
             let mut command = [0; FRAME];
             wait_for_frame(&input, deadline).unwrap();
             input.read_exact(&mut command).unwrap();
             assert_eq!(command, frame(ALLOCATE, REQUEST_PORT, &[]));
-            if index == 1 && mode == "disconnect" {
+            if disconnect_at(&mode) == Some(index) {
                 eprintln!("broker disconnected");
                 return;
             }
@@ -106,6 +126,21 @@ function run(value) {
 run(10);
 </script>"#;
 
+const SHARED_PAGE: &str = r#"data:text/html,<title>waiting</title><script>
+const source = new Blob(['onconnect = e => e.ports[0].postMessage(40)'], {type:'text/javascript'});
+const url = URL.createObjectURL(source);
+function connect(name) {
+    const worker = new SharedWorker(url, name);
+    worker.onerror = () => {
+        worker.port.close();
+        if (location.hash && name === 'first') connect('second');
+        else document.title = name === 'second' ? 'two worker errors' : 'worker error';
+    };
+    worker.port.onmessage = e => { worker.port.close(); document.title = 'result:' + e.data; };
+}
+connect('first');
+</script>"#;
+
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
@@ -115,6 +150,10 @@ fn main() {
                 "broker",
                 "disconnect",
                 "silent",
+                "shared-control",
+                "shared-broker",
+                "shared-disconnect",
+                "shared-manager-disconnect",
                 "missing",
                 "missing-notify",
             ] {
@@ -140,7 +179,7 @@ fn main() {
                     continue;
                 }
                 assert!(output.status.success());
-                assert_eq!(trace.contains("result:40"), !fails_second_worker(mode));
+                assert_eq!(trace.contains("result:40"), !expects_worker_error(mode));
                 let requests: Vec<_> = trace
                     .lines()
                     .filter_map(|line| line.strip_prefix("worker namespace "))
@@ -150,18 +189,25 @@ fn main() {
                     .filter_map(|line| line.strip_prefix("parent namespace "))
                     .collect();
                 assert_eq!(requests, issued);
-                assert_eq!(trace.contains("broker joined"), mode != "constellation");
+                let children = if mode.starts_with("shared-") { 2 } else { 1 };
+                assert_eq!(trace.matches("content process ").count(), children);
+                assert_eq!(
+                    trace.matches("broker joined").count(),
+                    if uses_broker(mode) { children } else { 0 }
+                );
                 match mode {
-                    "broker" => {
+                    "broker" | "shared-broker" => {
                         assert_eq!(requests.len(), 2);
                         assert_ne!(requests[0], requests[1]);
                     }
-                    "disconnect" | "silent" => {
-                        assert_eq!(requests.len(), 1);
-                        if mode == "disconnect" {
+                    _ if expects_worker_error(mode) => {
+                        assert_eq!(trace.matches("namespace unset:").count(), 1);
+                        if let Some(index) = disconnect_at(mode) {
+                            assert_eq!(requests.len(), index);
                             assert!(trace.contains("broker disconnected"));
                             assert!(trace.contains("namespace unset: BrokenPipe, retired"));
                         } else {
+                            assert_eq!(requests.len(), 1);
                             assert!(trace.contains("withheld namespace "));
                             assert!(trace.contains("namespace unset: TimedOut, retired"));
                         }
@@ -173,7 +219,7 @@ fn main() {
         }
         [flag] if flag == "--page" => {
             run_page();
-            if let Some(broker) = BROKER.lock().unwrap().take() {
+            for broker in BROKERS.lock().unwrap().drain(..) {
                 broker.join().unwrap();
                 eprintln!("broker joined");
             }
@@ -181,7 +227,7 @@ fn main() {
         [flag, token] if flag == "--content-process" => {
             eprintln!("content process {}", std::process::id());
             let mode = std::env::var(MODE).unwrap();
-            if mode == "broker" || fails_second_worker(&mode) {
+            if uses_broker(&mode) {
                 let mut allocate = provider(
                     io::stdout()
                         .as_handle()
@@ -190,8 +236,20 @@ fn main() {
                         .into(),
                     io::stdin().as_handle().try_clone_to_owned().unwrap().into(),
                 );
+                let mut first = true;
                 PipelineNamespace::set_installer_broker(move || {
-                    assert!(std::thread::current().name().unwrap().starts_with("WW:"));
+                    let thread = std::thread::current();
+                    let name = thread.name().unwrap();
+                    if mode.starts_with("shared-") {
+                        if first {
+                            assert_eq!(name, "SharedWorkerManager");
+                        } else {
+                            assert!(name.starts_with("SWW:"));
+                        }
+                    } else {
+                        assert!(name.starts_with("WW:"));
+                    }
+                    first = false;
                     let result = allocate();
                     match &result {
                         Ok(id) => eprintln!("worker namespace {}", id.0),
@@ -214,7 +272,7 @@ fn main() {
 
 fn run_page() {
     let mode = std::env::var(MODE).unwrap();
-    if mode == "broker" || fails_second_worker(&mode) {
+    if uses_broker(&mode) {
         EventLoop::set_namespace_broker(open_broker).unwrap();
     }
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -223,15 +281,24 @@ fn run_page() {
     let servo = ServoBuilder::default()
         .opts(servo::Opts {
             multiprocess: true,
-            brokered_script_namespaces: mode != "constellation",
+            brokered_script_namespaces: uses_broker(&mode) || mode.starts_with("missing"),
             hard_fail: mode != "missing-notify",
             ..servo::Opts::default()
         })
         .build();
     let startup = Rc::new(Startup::default());
+    let mut url = Url::parse(if mode.starts_with("shared-") {
+        SHARED_PAGE
+    } else {
+        PAGE
+    })
+    .unwrap();
+    if mode == "shared-manager-disconnect" {
+        url.set_fragment(Some("two-clients"));
+    }
     let view = WebViewBuilder::new(&servo, context)
         .delegate(startup.clone())
-        .url(Url::parse(PAGE).unwrap())
+        .url(url)
         .build();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -242,13 +309,17 @@ fn run_page() {
             return;
         }
         let title = view.page_title();
-        if title.as_deref() == Some("worker error") {
-            assert!(fails_second_worker(&mode));
-            eprintln!("worker error");
+        if let Some(error @ ("worker error" | "two worker errors")) = title.as_deref() {
+            assert!(expects_worker_error(&mode));
+            assert_eq!(
+                error == "two worker errors",
+                mode == "shared-manager-disconnect"
+            );
+            eprintln!("{error}");
             return;
         }
         if title.as_deref() == Some("result:40") {
-            assert!(!fails_second_worker(&mode));
+            assert!(!expects_worker_error(&mode));
             eprintln!("result:40");
             return;
         }
