@@ -80,6 +80,8 @@ fn verify_text_entry() {
     let mut target = None;
     let mut typed = false;
     let mut submitted = false;
+    let mut button_clicked = false;
+    let mut button_action_sent = false;
     let mut disabled_verified = false;
     let mut read_only_verified = false;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -103,10 +105,16 @@ fn verify_text_entry() {
                 }
                 "/favicon.ico" => "",
                 path => {
-                    assert!(typed && !submitted);
-                    assert_eq!(path, "/submit?other=&q=octane");
-                    submitted = true;
-                    "<!doctype html>Confirmed"
+                    if path == "/submit?other=&q=octane" {
+                        assert!(typed && !submitted);
+                        submitted = true;
+                        "<!doctype html><p>Confirmed</p><form action='/button'><button name=confirm value=yes aria-label='Confirm action'>Continue</button><button disabled aria-label='Unavailable'>Unavailable</button></form>"
+                    } else {
+                        assert_eq!(path, "/button?confirm=yes");
+                        assert!(submitted && !button_clicked);
+                        button_clicked = true;
+                        "<!doctype html>Button confirmed"
+                    }
                 }
             };
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
@@ -128,6 +136,22 @@ fn verify_text_entry() {
                 }
             }
             for (id, node) in update.nodes {
+                if submitted
+                    && !button_action_sent
+                    && node.role() == Role::Button
+                    && node.label() == Some("Confirm action")
+                {
+                    assert!(node.supports_action(Action::Click) && !node.is_disabled());
+                    button_action_sent = true;
+                    servo.forward_accessibility_action(ActionRequest {
+                        action: Action::Click,
+                        target_tree: update.tree_id,
+                        target_node: id,
+                        data: None,
+                    });
+                } else if node.role() == Role::Button && node.label() == Some("Unavailable") {
+                    assert!(node.is_disabled());
+                }
                 if node.role() == Role::TextInput && node.label() == Some("Locked") {
                     assert!(node.is_disabled());
                     disabled_verified = true;
@@ -151,14 +175,24 @@ fn verify_text_entry() {
                         target_node: id,
                         data: None,
                     });
+                } else if button_clicked
+                    && node.role() == Role::TextRun
+                    && node.value() == Some("Button confirmed")
+                {
+                    assert_eq!(
+                        view.url().as_ref(),
+                        Some(&start.join("button?confirm=yes").unwrap())
+                    );
+                    println!(
+                        "Query focused; GET /submit?other=&q=octane; native button click GET /button?confirm=yes; Button confirmed"
+                    );
+                    return;
                 } else if submitted
                     && node.role() == Role::TextRun
                     && node.value() == Some("Confirmed")
                 {
                     assert_eq!(view.url().as_ref(), Some(&expected));
                     assert!(disabled_verified && read_only_verified);
-                    println!("Query focused; GET /submit?other=&q=octane; Confirmed");
-                    return;
                 }
             }
         }
