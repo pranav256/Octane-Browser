@@ -83,6 +83,12 @@ pub fn exercise(tx: File, rx: File) -> u8 {
 
     initialize();
     assert!(opts::get().multiprocess);
+    let source = servo_base::id::ScriptNamespaceSource::Broker;
+    assert_eq!(
+        source.configure().unwrap_err().kind(),
+        ErrorKind::NotConnected
+    );
+    println!("missing_broker=NotConnected");
     // The test alone retains handles to release and inspect a late reply after timeout.
     let controls = cfg!(silent_broker).then(|| (tx.try_clone().unwrap(), rx.try_clone().unwrap()));
     let mut connection = Some((tx, rx));
@@ -112,6 +118,7 @@ pub fn exercise(tx: File, rx: File) -> u8 {
     let initial = allocate().unwrap();
     assert_eq!(initial, PipelineNamespaceId(2));
     PipelineNamespace::set_installer_broker(allocate).unwrap();
+    source.configure().unwrap();
     PipelineNamespace::configure_for_script(|| panic!("unexpected Constellation fallback"));
     println!("script_configured=true constellation_evaluated=false");
     PipelineNamespace::install(initial);
