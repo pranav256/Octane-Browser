@@ -1,0 +1,85 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use dpi::PhysicalSize;
+use servo::accesskit::{Action, ActionRequest, Role, TreeUpdate};
+use servo::{
+    LoadStatus, Preferences, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView,
+    WebViewBuilder, WebViewDelegate,
+};
+use url::Url;
+
+#[derive(Default)]
+struct Updates(RefCell<Vec<TreeUpdate>>);
+
+impl WebViewDelegate for Updates {
+    fn notify_accessibility_tree_update(&self, _: WebView, update: TreeUpdate) {
+        self.0.borrow_mut().push(update);
+    }
+}
+
+#[test]
+fn locate_named_link_and_verify_navigation_without_script() {
+    verify_link("<a href='data:text/html,Confirmed'>Continue</a>");
+}
+
+#[test]
+#[ignore = "Servo 0.9.0 exposes Next instead of Continue; recheck on fork integration (#50512)"]
+fn aria_label_overrides_link_text() {
+    verify_link("<a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>");
+}
+
+fn verify_link(link: &str) {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
+    context.make_current().unwrap();
+    let servo = ServoBuilder::default()
+        .preferences(Preferences {
+            accessibility_enabled: true,
+            ..Preferences::default()
+        })
+        .build();
+    let updates = Rc::new(Updates::default());
+    let start = Url::parse(&format!(
+        "data:text/html,<!doctype html><a href='data:text/html,Wrong'>Cancel</a>{link}"
+    ))
+    .unwrap();
+    let view = WebViewBuilder::new(&servo, context)
+        .delegate(updates.clone())
+        .url(start.clone())
+        .build();
+    view.set_accessibility_active(true);
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut clicked = false;
+    loop {
+        assert!(Instant::now() < deadline, "timed out; clicked={clicked}");
+        servo.spin_event_loop();
+        for update in updates.0.take() {
+            for (id, node) in update.nodes {
+                if !clicked && node.role() == Role::Link && node.label() == Some("Continue") {
+                    assert_eq!(view.url().as_ref(), Some(&start));
+                    assert!(node.supports_action(Action::Click));
+                    servo.forward_accessibility_action(ActionRequest {
+                        action: Action::Click,
+                        target_tree: update.tree_id,
+                        target_node: id,
+                        data: None,
+                    });
+                    clicked = true;
+                } else if clicked
+                    && node.role() == Role::TextRun
+                    && node.value() == Some("Confirmed")
+                {
+                    assert_eq!(view.url().unwrap().as_str(), "data:text/html,Confirmed");
+                    return;
+                }
+            }
+        }
+        if view.load_status() == LoadStatus::Complete {
+            assert_ne!(view.url().unwrap().as_str(), "data:text/html,Wrong");
+        }
+        std::thread::park_timeout(Duration::from_millis(2));
+    }
+}
