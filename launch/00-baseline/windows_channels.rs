@@ -95,6 +95,7 @@ fn broker(mut input: File, mut output: File) -> Result<(), String> {
     }
 }
 
+#[cfg(not(namespace_provider))]
 fn request(
     input: &mut File,
     output: &mut File,
@@ -105,10 +106,18 @@ fn request(
 ) -> [u8; FRAME] {
     let mut request = frame(op, id, bytes);
     request[5..9].copy_from_slice(&(claimed_len as u32).to_le_bytes());
-    input.write_all(&request).unwrap();
+    exchange(input, output, &request).unwrap()
+}
+
+fn exchange(
+    input: &mut File,
+    output: &mut File,
+    request: &[u8; FRAME],
+) -> std::io::Result<[u8; FRAME]> {
+    input.write_all(request)?;
     let mut response = [0; FRAME];
-    output.read_exact(&mut response).unwrap();
-    response
+    output.read_exact(&mut response)?;
+    Ok(response)
 }
 
 fn child(args: &[std::ffi::OsString]) -> u8 {
@@ -219,7 +228,7 @@ fn main() -> ExitCode {
         println!("sandboxed={sandboxed} child_result={result}");
         assert_eq!(result, 0);
         let broker_result = broker.join().unwrap();
-        if sandboxed {
+        if sandboxed && cfg!(all(servo_relay, not(namespace_provider))) {
             assert_eq!(
                 broker_result.unwrap_err(),
                 "child disconnected with 1 pending replies"
@@ -229,7 +238,7 @@ fn main() -> ExitCode {
             broker_result.unwrap();
         }
         #[cfg(servo_relay)]
-        println!("sandboxed={sandboxed} namespace_relay=ok");
+        println!("sandboxed={sandboxed} namespace_relay=ok broker_joined=true");
         #[cfg(not(servo_relay))]
         println!(
             "sandboxed={sandboxed} created=2 sent=3 bounded=256B oversize_rejected=true close=true replay_rejected=true unknown_id_rejected=true"

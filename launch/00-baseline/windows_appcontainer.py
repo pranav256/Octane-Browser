@@ -3,7 +3,9 @@
 Use the same Rust toolchain as the fork build. Exit 1 means the IPC round trip
 failed, even if the separate inherited pipe and containment checks passed.
 Use --channels instead of an rlib to test the standalone broker ID protocol.
-Use --relay <fork debug/deps> for the broker-local Servo namespace relay.
+Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib]
+for the local-channel relay or multiprocess broker provider, respectively.
+Pass exact hashed rlib paths when the build directory contains multiple versions.
 """
 
 import csv
@@ -23,32 +25,25 @@ def run(*args: str | Path) -> str:
 
 def main() -> int:
     source = Path(__file__).resolve()
-    channels = sys.argv[1] in ("--channels", "--relay")
+    channels = sys.argv[1] in ("--channels", "--relay", "--provider")
     if channels:
         probe = source.with_name("windows_channels.rs")
         dependencies = []
-        if sys.argv[1] == "--relay":
+        if sys.argv[1] in ("--relay", "--provider"):
             deps = Path(sys.argv[2]).resolve(strict=True)
-            configs = list(deps.glob("libservo_config-*.rlib"))
-            if len(sys.argv) > 3:
-                config = Path(sys.argv[3]).resolve(strict=True)
-            elif len(configs) == 1:
-                config = configs[0]
-            else:
-                raise ValueError("Pass a servo_config rlib from the Servo debug/deps directory")
-            if (
-                config.parent != deps
-                or not config.name.startswith("libservo_config-")
-                or config.suffix != ".rlib"
-            ):
-                raise ValueError(
-                    "Pass one servo_config rlib from the Servo debug/deps directory"
-                )
             dependencies = ["--cfg", "servo_relay", "-L", f"dependency={deps}"]
-            for name, lib in (
-                ("servo_base", next(deps.glob("libservo_base-*.rlib"))),
-                ("servo_config", config),
-            ):
+            if sys.argv[1] == "--provider":
+                dependencies.extend(["--cfg", "namespace_provider"])
+            for index, name in enumerate(("servo_config", "servo_base"), start=3):
+                matches = list(deps.glob(f"lib{name}-*.rlib"))
+                if len(sys.argv) > index:
+                    lib = Path(sys.argv[index]).resolve(strict=True)
+                elif len(matches) == 1:
+                    lib = matches[0]
+                else:
+                    raise ValueError(f"Pass the exact {name} rlib from {deps}")
+                if lib not in matches or not lib.is_file():
+                    raise ValueError(f"Expected a {name} rlib from {deps}")
                 print(lib.name, hashlib.sha256(lib.read_bytes()).hexdigest(), flush=True)
                 dependencies.extend(["--extern", f"{name}={lib}"])
     else:

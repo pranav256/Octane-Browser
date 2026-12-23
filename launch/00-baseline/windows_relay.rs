@@ -10,7 +10,9 @@ use servo_base::id::{
 };
 use servo_config::opts::{self, Opts};
 
-use super::{BAD_ID, FRAME, MAX, OK, TOO_LARGE, UNKNOWN, frame, request};
+#[cfg(not(namespace_provider))]
+use super::request;
+use super::{BAD_ID, FRAME, MAX, OK, TOO_LARGE, UNKNOWN, frame};
 
 const ALLOCATE: u8 = 1;
 const RECEIVE: u8 = 2;
@@ -29,6 +31,63 @@ pub fn initialize() {
     });
 }
 
+#[cfg(namespace_provider)]
+pub fn exercise(mut tx: File, mut rx: File) -> u8 {
+    use std::io::{ErrorKind, Result};
+    use std::time::Instant;
+
+    initialize();
+    assert!(opts::get().multiprocess);
+    let mut allocate = move || -> Result<PipelineNamespaceId> {
+        let ack = super::exchange(&mut tx, &mut rx, &frame(ALLOCATE, REQUEST_PORT, &[]))?;
+        if ack != frame(OK, REQUEST_PORT, &[]) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let response = super::exchange(&mut tx, &mut rx, &frame(RECEIVE, REPLY_PORT, &[]))?;
+        let payload: [u8; 4] = response[9..13].try_into().unwrap();
+        if response != frame(OK, REPLY_PORT, &payload) {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(PipelineNamespaceId(u32::from_le_bytes(payload)))
+    };
+    let initial = allocate().unwrap();
+    assert_eq!(initial, PipelineNamespaceId(2));
+    PipelineNamespace::set_installer_broker(allocate).unwrap();
+    PipelineNamespace::install(initial);
+    let script = PipelineId::new();
+    assert_eq!((script.namespace_id, script.index.0.get()), (initial, 1));
+    println!("multiprocess=true broker_provider=true script_id={script:?}");
+    for expected in [3, 4] {
+        let worker = std::thread::spawn(|| {
+            PipelineNamespace::auto_install();
+            PipelineId::new()
+        });
+        let id = worker.join().unwrap();
+        assert_eq!(id.namespace_id, PipelineNamespaceId(expected));
+        assert_eq!(id.index.0.get(), 1);
+        println!("auto_install=true pipeline_id={id:?}");
+    }
+    let start = Instant::now();
+    std::thread::spawn(|| {
+        let error = PipelineNamespace::try_auto_install().unwrap_err();
+        assert!(matches!(
+            error.kind(),
+            ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe
+        ));
+        servo_base::id::PIPELINE_NAMESPACE.with(|slot| assert!(slot.get().is_none()));
+    })
+    .join()
+    .unwrap();
+    let elapsed = start.elapsed();
+    assert!(elapsed < WAIT);
+    println!(
+        "broker_disconnect=true namespace_unset=true elapsed_us={}",
+        elapsed.as_micros()
+    );
+    0
+}
+
+#[cfg(not(namespace_provider))]
 pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     if std::env::args_os().any(|arg| arg == "--sandbox-child") {
         let (sender, service) = generic_channel::channel().unwrap();
@@ -115,6 +174,9 @@ pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
         let status = match (command[0], port) {
             _ if len > MAX => TOO_LARGE,
             _ if len != 0 => BAD_ID,
+            // Close before acknowledging the fourth request, after three complete replies.
+            #[cfg(namespace_provider)]
+            (ALLOCATE, REQUEST_PORT) if (allocated, pending) == (3, 0) => return Ok(()),
             (ALLOCATE, REQUEST_PORT) if pending == 2 => FULL,
             (ALLOCATE, REQUEST_PORT) if allocated == 3 => EXHAUSTED,
             (ALLOCATE, REQUEST_PORT) => {
