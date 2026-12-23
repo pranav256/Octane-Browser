@@ -4,7 +4,10 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use servo_base::generic_channel::{self, GenericCallback, ReceiveError, TryReceiveError};
-use servo_base::id::{PipelineNamespaceAllocator, PipelineNamespaceRequest};
+use servo_base::id::{
+    PipelineId, PipelineNamespace, PipelineNamespaceAllocator, PipelineNamespaceId,
+    PipelineNamespaceRequest,
+};
 use servo_config::opts::{self, Opts};
 
 use super::{BAD_ID, FRAME, MAX, OK, TOO_LARGE, UNKNOWN, frame, request};
@@ -27,14 +30,39 @@ pub fn initialize() {
 }
 
 pub fn exercise(mut tx: File, mut rx: File) -> u8 {
+    if std::env::args_os().any(|arg| arg == "--sandbox-child") {
+        let (sender, service) = generic_channel::channel().unwrap();
+        PipelineNamespace::set_installer_sender(sender);
+        for expected in [2, 3] {
+            let worker = std::thread::spawn(|| {
+                PipelineNamespace::auto_install();
+                PipelineId::new()
+            });
+            let Ok(PipelineNamespaceRequest(reply)) = service.try_recv_timeout(WAIT) else {
+                panic!("installer request not received");
+            };
+            let ack = request(&mut tx, &mut rx, ALLOCATE, REQUEST_PORT, &[], 0);
+            assert_eq!(ack, frame(OK, REQUEST_PORT, &[]));
+            let response = request(&mut tx, &mut rx, RECEIVE, REPLY_PORT, &[], 0);
+            let payload: [u8; 4] = response[9..13].try_into().unwrap();
+            assert_eq!(response, frame(OK, REPLY_PORT, &payload));
+            reply
+                .send(PipelineNamespaceId(u32::from_le_bytes(payload)))
+                .unwrap();
+            let id = worker.join().unwrap();
+            assert_eq!(id.namespace_id, PipelineNamespaceId(expected));
+            assert_eq!(id.index.0.get(), 1);
+            println!("auto_install=true pipeline_id={id:?}");
+        }
+        // Leave the third reply pending so disconnect still tests broker cleanup.
+        let ack = request(&mut tx, &mut rx, ALLOCATE, REQUEST_PORT, &[], 0);
+        assert_eq!(ack, frame(OK, REQUEST_PORT, &[]));
+        return 0;
+    }
     let mut check = |op, port, length, status, bytes: &[u8]| {
         let reply = request(&mut tx, &mut rx, op, port, &[], length);
         assert_eq!(reply, frame(status, port, bytes), "op={op} port={port}");
     };
-    if std::env::args_os().any(|arg| arg == "--sandbox-child") {
-        check(ALLOCATE, REQUEST_PORT, 0, OK, &[]);
-        return 0;
-    }
     check(ALLOCATE, REPLY_PORT, 0, UNKNOWN, &[]);
     check(RECEIVE, REQUEST_PORT, 0, UNKNOWN, &[]);
     check(ALLOCATE, 99, 0, UNKNOWN, &[]);
