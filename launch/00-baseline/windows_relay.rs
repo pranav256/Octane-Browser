@@ -12,6 +12,8 @@ use servo_config::opts::{self, Opts};
 
 #[cfg(not(namespace_provider))]
 use super::request;
+#[cfg(namespace_provider)]
+use super::windows_namespace_pipe::{DEADLINE, provider, wait_for_frame};
 use super::{BAD_ID, FRAME, MAX, OK, TOO_LARGE, UNKNOWN, frame};
 
 const ALLOCATE: u8 = 1;
@@ -23,8 +25,6 @@ const FULL: u8 = 5;
 const EMPTY: u8 = 6;
 const EXHAUSTED: u8 = 7;
 const WAIT: Duration = Duration::from_secs(1);
-#[cfg(namespace_provider)]
-const DEADLINE: Duration = Duration::from_millis(250);
 const RELEASE_LATE: u8 = 3;
 
 pub fn initialize() {
@@ -35,50 +35,8 @@ pub fn initialize() {
 }
 
 #[cfg(namespace_provider)]
-fn wait_for_frame(pipe: &File, deadline: std::time::Instant) -> std::io::Result<()> {
-    use std::ffi::c_void;
-    use std::os::windows::io::AsRawHandle;
-    use std::ptr::null_mut;
-
-    unsafe extern "system" {
-        fn PeekNamedPipe(
-            pipe: *mut c_void,
-            buffer: *mut c_void,
-            size: u32,
-            read: *mut u32,
-            available: *mut u32,
-            remaining: *mut u32,
-        ) -> i32;
-    }
-    loop {
-        let mut available = 0;
-        // SAFETY: the pipe stays open and only the byte count is requested. There is one reader.
-        let ok = unsafe {
-            PeekNamedPipe(
-                pipe.as_raw_handle(),
-                null_mut(),
-                0,
-                null_mut(),
-                &mut available,
-                null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(std::io::ErrorKind::TimedOut.into());
-        }
-        if available as usize >= FRAME {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-}
-
-#[cfg(namespace_provider)]
 pub fn exercise(tx: File, rx: File) -> u8 {
-    use std::io::{ErrorKind, Result};
+    use std::io::ErrorKind;
     use std::time::Instant;
 
     initialize();
@@ -91,30 +49,7 @@ pub fn exercise(tx: File, rx: File) -> u8 {
     println!("missing_broker=NotConnected");
     // The test alone retains handles to release and inspect a late reply after timeout.
     let controls = cfg!(silent_broker).then(|| (tx.try_clone().unwrap(), rx.try_clone().unwrap()));
-    let mut connection = Some((tx, rx));
-    let mut allocate = move || -> Result<PipelineNamespaceId> {
-        // Replies have no request IDs. Retire both handles on any incomplete exchange.
-        let (mut tx, mut rx) = connection.take().ok_or(ErrorKind::NotConnected)?;
-        let deadline = Instant::now() + DEADLINE;
-        let mut exchange = |op, port| -> Result<[u8; FRAME]> {
-            tx.write_all(&frame(op, port, &[]))?;
-            wait_for_frame(&rx, deadline)?;
-            let mut response = [0; FRAME];
-            rx.read_exact(&mut response)?;
-            Ok(response)
-        };
-        let ack = exchange(ALLOCATE, REQUEST_PORT)?;
-        if ack != frame(OK, REQUEST_PORT, &[]) {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        let response = exchange(RECEIVE, REPLY_PORT)?;
-        let payload: [u8; 4] = response[9..13].try_into().unwrap();
-        if response != frame(OK, REPLY_PORT, &payload) {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        connection = Some((tx, rx));
-        Ok(PipelineNamespaceId(u32::from_le_bytes(payload)))
-    };
+    let mut allocate = provider(tx, rx);
     let initial = allocate().unwrap();
     assert_eq!(initial, PipelineNamespaceId(2));
     PipelineNamespace::set_installer_broker(allocate).unwrap();

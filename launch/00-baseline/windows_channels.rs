@@ -1,4 +1,7 @@
 //! Exercise broker-owned logical channels over two pre-created AppContainer pipes.
+mod windows_frame;
+#[cfg(namespace_provider)]
+mod windows_namespace_pipe;
 #[cfg(servo_relay)]
 mod windows_relay;
 use std::ffi::OsStr;
@@ -8,12 +11,10 @@ use std::io::{Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::process::ExitCode;
+use windows_frame::{FRAME, MAX, OK, frame};
 #[cfg(servo_relay)]
 use windows_relay::{broker, exercise};
 
-const MAX: usize = 256;
-const FRAME: usize = 9 + MAX;
-const OK: u8 = 0;
 const UNKNOWN: u8 = 1;
 #[cfg(not(servo_relay))]
 const CLOSED: u8 = 2;
@@ -34,16 +35,6 @@ unsafe extern "C" {
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
-}
-
-fn frame(op: u8, id: u32, bytes: &[u8]) -> [u8; FRAME] {
-    assert!(bytes.len() <= MAX);
-    let mut out = [0; FRAME];
-    out[0] = op;
-    out[1..5].copy_from_slice(&id.to_le_bytes());
-    out[5..9].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out[9..9 + bytes.len()].copy_from_slice(bytes);
-    out
 }
 
 #[cfg(not(servo_relay))]
