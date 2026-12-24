@@ -41,7 +41,7 @@ fn main() {
             eprintln!("content process {}", std::process::id());
             servo::run_content_process(token.clone(), servo::ContentProcessParameters::default());
         }
-        [] => verify_stale_link(),
+        [] => verify_stale_link(true),
         [flag] if flag == "--aria-link" => verify_link(ARIA_LINK, true),
         [flag] if flag == "--text-entry" => verify_text_entry(),
         _ => panic!("unexpected probe arguments"),
@@ -227,13 +227,13 @@ fn verify_text_entry() {
 }
 
 #[cfg(not(test))]
-fn verify_stale_link() {
+pub(crate) fn verify_stale_link(multiprocess: bool) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
     let servo = ServoBuilder::default()
         .opts(servo::Opts {
-            multiprocess: true,
+            multiprocess,
             ..servo::Opts::default()
         })
         .preferences(Preferences {
@@ -308,7 +308,10 @@ fn verify_stale_link() {
         std::thread::park_timeout(Duration::from_millis(2));
     }
 
-    servo.forward_accessibility_action(stale.unwrap());
+    let stale = stale.unwrap();
+    let fresh = fresh.unwrap();
+    assert_ne!(stale, fresh, "replacement reused a stale reference");
+    servo.forward_accessibility_action(stale);
     let stale_deadline = Instant::now() + Duration::from_millis(500);
     while Instant::now() < stale_deadline {
         servo.spin_event_loop();
@@ -319,20 +322,23 @@ fn verify_stale_link() {
         );
         std::thread::park_timeout(Duration::from_millis(2));
     }
-    servo.forward_accessibility_action(fresh.unwrap());
+    servo.forward_accessibility_action(fresh);
     loop {
         assert!(
             Instant::now() < deadline,
             "fresh accessible target timed out"
         );
         servo.spin_event_loop();
-        if view
-            .url()
-            .as_ref()
-            .is_some_and(|url| url.as_str() == "data:text/html,Confirmed")
-        {
-            println!("Stale target rejected; fresh Continue activated");
-            return;
+        for update in updates.0.take() {
+            if update
+                .nodes
+                .iter()
+                .any(|(_, node)| node.role() == Role::TextRun && node.value() == Some("Confirmed"))
+            {
+                assert_eq!(view.url().unwrap().as_str(), "data:text/html,Confirmed");
+                println!("Stale target rejected; fresh Continue activated; Confirmed");
+                return;
+            }
         }
         std::thread::park_timeout(Duration::from_millis(2));
     }

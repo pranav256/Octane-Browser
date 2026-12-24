@@ -32,11 +32,7 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     let sandboxed = args[0] == "--sandbox-child";
     // The parent requires check_child's pipe reply, even if Servo exits early with code 0.
     #[cfg(servo_engine)]
-    native_accessibility::verify_link_with(
-        "<a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>",
-        false,
-        |servo, _, action| servo.forward_accessibility_action(action),
-    );
+    native_accessibility::verify_stale_link(false);
     // SAFETY: the marker lives through the call; each inherited endpoint is consumed once.
     let permissions = unsafe { check_child(parent, marker.as_ptr(), pipe, reply) };
     let expected = if sandboxed { 20 } else { 10 };
@@ -110,7 +106,7 @@ fn main() -> ExitCode {
             #[cfg(content_channel)]
             0 => "unprivileged_content_channel_created",
             #[cfg(servo_engine)]
-            0 => "single_process_servo_continue_confirmed_and_dropped",
+            0 => "single_process_servo_stale_rejected_fresh_confirmed_and_dropped",
             #[cfg(not(any(content_channel, servo_engine)))]
             0 => "round_trip_complete",
             30 => "create_channel_failed",
