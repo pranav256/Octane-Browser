@@ -8,28 +8,43 @@ for the local-channel relay or multiprocess broker provider, respectively.
 Use --silent with the same libraries to hold a worker reply past its deadline.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
+Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
+to run a whole single-process engine in a child, independently of the IPC bootstrap.
 Pass exact hashed rlib paths when the build directory contains multiple versions.
 """
 
 import csv
 import hashlib
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 
 
-def run(*args: str | Path) -> str:
+def run(*args: str | Path, timeout: int = 60) -> str:
     try:
-        return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=60).strip()
+        return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT, timeout=timeout).strip()
     except subprocess.CalledProcessError as error:
         raise RuntimeError(error.output) from error
 
 
 def main() -> int:
     source = Path(__file__).resolve()
+    engine = sys.argv[1] == "--engine"
     channels = sys.argv[1] in ("--channels", "--relay", "--provider", "--silent")
-    if channels:
+    if engine:
+        probe = source.with_suffix(".rs")
+        deps = Path(sys.argv[2]).resolve(strict=True).parent
+        dependencies = ["--cfg", "servo_engine", "-L", f"dependency={deps}", "-C", "link-arg=/DEBUG:NONE"]
+        for index, name in enumerate(("servo", "dpi", "url", "rustls"), start=2):
+            lib = Path(sys.argv[index]).resolve(strict=True)
+            if lib.parent != deps or not lib.match(f"lib{name}-*.rlib"):
+                raise ValueError(f"Expected a {name} rlib from {deps}")
+            dependencies.extend(["--extern", f"{name}={lib}"])
+        for folder in sys.argv[6:]:
+            dependencies.extend(["-L", f"native={Path(folder).resolve(strict=True)}"])
+    elif channels:
         probe = source.with_name("windows_channels.rs")
         dependencies = []
         if sys.argv[1] != "--channels":
@@ -68,7 +83,7 @@ def main() -> int:
     owner = next(csv.reader([run("whoami.exe", "/user", "/fo", "csv", "/nh")]))[1]
     if not owner.startswith("S-1-"):
         raise ValueError("Unexpected user SID")
-    print(run("rustc", "-V"), probe.name if channels else ipc.name, flush=True)
+    print(run("rustc", "-V"), probe.name if channels or engine else ipc.name, flush=True)
     with tempfile.TemporaryDirectory(prefix="octane-appcontainer-") as folder:
         root = Path(folder)
         obj = root / "launcher.obj"
@@ -79,9 +94,13 @@ def main() -> int:
             "/c", source.with_suffix(".cpp"), f"/Fo{obj}")
         run("rustc", "--edition=2024", "-Dwarnings", probe, *dependencies,
             "-C", "linker=lld-link.exe", "-C", f"link-arg={obj}",
-            "-l", "userenv", "-l", "advapi32", "-o", exe)
+            "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180 if engine else 60)
         print("binary_sha256=" + hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
-        # Only the disposable executable is readable by the container, not the marker.
+        # Grant read/execute only on disposable runtime copies, never the build or marker.
+        if engine:
+            for dll in deps.parent.glob("*.dll"):
+                shutil.copyfile(dll, root / dll.name)
+            run("icacls.exe", root / "*.dll", "/grant:r", "*S-1-15-2-1:(RX)")
         run("icacls.exe", exe, "/grant:r", "*S-1-15-2-1:(RX)")
         run("icacls.exe", marker, "/grant:r", f"*{owner}:(F)", "/inheritance:r")
         args = [exe, "--channels", marker] if channels else [exe, marker]

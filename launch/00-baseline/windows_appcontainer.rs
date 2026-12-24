@@ -1,13 +1,18 @@
-//! Compare inherited pipe endpoints with Servo's current sender-transfer bootstrap.
+//! Compare Servo's IPC bootstrap and a whole single-process engine under AppContainer.
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
-#[cfg(not(content_channel))]
+#[cfg(not(any(content_channel, servo_engine)))]
 use std::time::Duration;
 
+#[cfg(not(servo_engine))]
 use ipc_channel::ipc;
-#[cfg(not(content_channel))]
+#[cfg(not(any(content_channel, servo_engine)))]
 use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
+
+#[cfg(servo_engine)]
+#[allow(dead_code)] // The standalone multiprocess probe has its own entry point.
+mod native_accessibility;
 
 unsafe extern "C" {
     fn launch_child(path: *const u16, endpoint: *const u16, sandboxed: bool) -> i32;
@@ -25,6 +30,13 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     let pipe = args[3].to_str().unwrap().parse().unwrap();
     let reply = args[4].to_str().unwrap().parse().unwrap();
     let sandboxed = args[0] == "--sandbox-child";
+    // The parent requires check_child's pipe reply, even if Servo exits early with code 0.
+    #[cfg(servo_engine)]
+    native_accessibility::verify_link_with(
+        "<a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>",
+        false,
+        |servo, _, action| servo.forward_accessibility_action(action),
+    );
     // SAFETY: the marker lives through the call; each inherited endpoint is consumed once.
     let permissions = unsafe { check_child(parent, marker.as_ptr(), pipe, reply) };
     let expected = if sandboxed { 20 } else { 10 };
@@ -47,11 +59,13 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
             Err(_) => 30,
         };
     }
-    #[cfg(not(content_channel))]
+    #[cfg(servo_engine)]
+    return 0;
+    #[cfg(not(any(content_channel, servo_engine)))]
     bootstrap(args, normal)
 }
 
-#[cfg(not(content_channel))]
+#[cfg(not(any(content_channel, servo_engine)))]
 fn bootstrap(args: &[std::ffi::OsString], normal: u32) -> u8 {
     let Ok((sender, receiver)) = ipc::channel::<u8>() else {
         return if normal == 5 { 34 } else { 30 };
@@ -76,13 +90,15 @@ fn main() -> ExitCode {
     assert_eq!(args.len(), 1, "expected the private marker path");
     let marker = wide(&args[0]);
     for sandboxed in [false, true] {
-        #[cfg(not(content_channel))]
+        #[cfg(not(any(content_channel, servo_engine)))]
         let (server, name) = IpcOneShotServer::<IpcSender<u8>>::new().unwrap();
+        #[cfg(servo_engine)]
+        let name = "engine";
         #[cfg(content_channel)]
         let name = "create-only";
         let endpoint = wide(OsStr::new(&name));
         // accept() has no timeout. The parent exits after the bounded child wait, even on failure.
-        #[cfg(not(content_channel))]
+        #[cfg(not(any(content_channel, servo_engine)))]
         std::thread::spawn(move || {
             if let Ok((_, reply)) = server.accept() {
                 let _ = reply.send(42);
@@ -93,7 +109,9 @@ fn main() -> ExitCode {
         let stage = match code {
             #[cfg(content_channel)]
             0 => "unprivileged_content_channel_created",
-            #[cfg(not(content_channel))]
+            #[cfg(servo_engine)]
+            0 => "single_process_servo_continue_confirmed_and_dropped",
+            #[cfg(not(any(content_channel, servo_engine)))]
             0 => "round_trip_complete",
             30 => "create_channel_failed",
             31 => "connect_failed",
