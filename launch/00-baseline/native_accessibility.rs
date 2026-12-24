@@ -80,6 +80,10 @@ fn verify_text_entry() {
     let mut target = None;
     let mut typed = false;
     let mut submitted = false;
+    let mut response_verified = false;
+    let mut enabled_button = None;
+    let mut disabled_button = None;
+    let mut disabled_deadline = None;
     let mut button_clicked = false;
     let mut button_action_sent = false;
     let mut disabled_verified = false;
@@ -99,23 +103,24 @@ fn verify_text_entry() {
                     break;
                 }
             }
-            let body = match request.split_whitespace().nth(1).unwrap() {
+            let mut request = request.split_whitespace();
+            assert_eq!(request.next(), Some("GET"));
+            let body = match request.next().unwrap() {
                 "/" => {
                     "<!doctype html><form action='/submit'><input name=other aria-label='Other'><input type=text name=q aria-label='Query'><input disabled aria-label='Locked'><input readonly aria-label='Read only'><input type=submit></form>"
                 }
                 "/favicon.ico" => "",
-                path => {
-                    if path == "/submit?other=&q=octane" {
-                        assert!(typed && !submitted);
-                        submitted = true;
-                        "<!doctype html><p>Confirmed</p><form action='/button'><button name=confirm value=yes aria-label='Confirm action'>Continue</button><button disabled aria-label='Unavailable'>Unavailable</button></form>"
-                    } else {
-                        assert_eq!(path, "/button?confirm=yes");
-                        assert!(submitted && !button_clicked);
-                        button_clicked = true;
-                        "<!doctype html>Button confirmed"
-                    }
+                "/submit?other=&q=octane" => {
+                    assert!(typed && !submitted);
+                    submitted = true;
+                    "<!doctype html><p>Confirmed</p><form action='/button'><button name=confirm value=yes aria-label='Confirm action'>Continue</button><button disabled formaction='/disabled'>Unavailable</button></form>"
                 }
+                "/button?confirm=yes" => {
+                    assert!(button_action_sent && !button_clicked);
+                    button_clicked = true;
+                    "<!doctype html>Button confirmed"
+                }
+                path => panic!("unexpected request: {path}"),
             };
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
         }
@@ -136,21 +141,24 @@ fn verify_text_entry() {
                 }
             }
             for (id, node) in update.nodes {
-                if submitted
-                    && !button_action_sent
-                    && node.role() == Role::Button
-                    && node.label() == Some("Confirm action")
-                {
-                    assert!(node.supports_action(Action::Click) && !node.is_disabled());
-                    button_action_sent = true;
-                    servo.forward_accessibility_action(ActionRequest {
+                if submitted && node.role() == Role::Button {
+                    let click = ActionRequest {
                         action: Action::Click,
                         target_tree: update.tree_id,
                         target_node: id,
                         data: None,
-                    });
-                } else if node.role() == Role::Button && node.label() == Some("Unavailable") {
-                    assert!(node.is_disabled());
+                    };
+                    match node.label() {
+                        Some("Confirm action") => {
+                            assert!(node.supports_action(Action::Click) && !node.is_disabled());
+                            enabled_button = Some(click);
+                        }
+                        Some("Unavailable") => {
+                            assert!(node.is_disabled());
+                            disabled_button = Some(click);
+                        }
+                        _ => {}
+                    }
                 }
                 if node.role() == Role::TextInput && node.label() == Some("Locked") {
                     assert!(node.is_disabled());
@@ -184,7 +192,7 @@ fn verify_text_entry() {
                         Some(&start.join("button?confirm=yes").unwrap())
                     );
                     println!(
-                        "Query focused; GET /submit?other=&q=octane; native button click GET /button?confirm=yes; Button confirmed"
+                        "Query focused; GET /submit?other=&q=octane; disabled click: no navigation for 500ms; native button click GET /button?confirm=yes; Button confirmed"
                     );
                     return;
                 } else if submitted
@@ -193,14 +201,28 @@ fn verify_text_entry() {
                 {
                     assert_eq!(view.url().as_ref(), Some(&expected));
                     assert!(disabled_verified && read_only_verified);
+                    response_verified = true;
                 }
+            }
+        }
+        if !button_action_sent && response_verified && enabled_button.is_some() {
+            assert_eq!(view.url().as_ref(), Some(&expected));
+            if let Some(until) = disabled_deadline {
+                if Instant::now() >= until {
+                    button_action_sent = true;
+                    servo.forward_accessibility_action(enabled_button.take().unwrap());
+                }
+            } else if let Some(disabled) = disabled_button.take() {
+                servo.forward_accessibility_action(disabled);
+                disabled_deadline = Some(Instant::now() + Duration::from_millis(500));
             }
         }
         std::thread::park_timeout(Duration::from_millis(2));
     }
     panic!(
-        "text entry timed out: located={} focused={typed} submitted={submitted}",
-        target.is_some()
+        "text entry timed out: located={} focused={typed} submitted={submitted} response={response_verified} disabled_click={} enabled_click={button_action_sent}",
+        target.is_some(),
+        disabled_deadline.is_some()
     );
 }
 
