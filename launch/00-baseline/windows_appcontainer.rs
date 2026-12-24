@@ -32,7 +32,11 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     let sandboxed = args[0] == "--sandbox-child";
     // The parent requires check_child's pipe reply, even if Servo exits early with code 0.
     #[cfg(servo_engine)]
-    native_accessibility::verify_stale_link(false);
+    match args[5].to_str().unwrap() {
+        "engine" => native_accessibility::verify_stale_link(false),
+        "form" => native_accessibility::verify_text_entry(false),
+        _ => panic!("unknown engine fixture"),
+    }
     // SAFETY: the marker lives through the call; each inherited endpoint is consumed once.
     let permissions = unsafe { check_child(parent, marker.as_ptr(), pipe, reply) };
     let expected = if sandboxed { 20 } else { 10 };
@@ -85,11 +89,20 @@ fn main() -> ExitCode {
     }
     assert_eq!(args.len(), 1, "expected the private marker path");
     let marker = wide(&args[0]);
-    for sandboxed in [false, true] {
+    #[cfg(servo_engine)]
+    let cases = [
+        ("engine", false),
+        ("engine", true),
+        ("form", false),
+        ("form", true),
+    ];
+    #[cfg(not(servo_engine))]
+    let cases = [("ipc", false), ("ipc", true)];
+    for (_case, sandboxed) in cases {
         #[cfg(not(any(content_channel, servo_engine)))]
         let (server, name) = IpcOneShotServer::<IpcSender<u8>>::new().unwrap();
         #[cfg(servo_engine)]
-        let name = "engine";
+        let name = _case;
         #[cfg(content_channel)]
         let name = "create-only";
         let endpoint = wide(OsStr::new(&name));
@@ -105,6 +118,8 @@ fn main() -> ExitCode {
         let stage = match code {
             #[cfg(content_channel)]
             0 => "unprivileged_content_channel_created",
+            #[cfg(servo_engine)]
+            0 if name == "form" => "single_process_servo_offline_form_confirmed_and_dropped",
             #[cfg(servo_engine)]
             0 => "single_process_servo_stale_rejected_fresh_confirmed_and_dropped",
             #[cfg(not(any(content_channel, servo_engine)))]

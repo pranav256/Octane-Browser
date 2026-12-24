@@ -43,27 +43,57 @@ fn main() {
         }
         [] => verify_stale_link(true),
         [flag] if flag == "--aria-link" => verify_link(ARIA_LINK, true),
-        [flag] if flag == "--text-entry" => verify_text_entry(),
+        [flag] if flag == "--text-entry" => verify_text_entry(true),
         _ => panic!("unexpected probe arguments"),
     }
 }
 
 #[cfg(not(test))]
-fn verify_text_entry() {
+#[derive(Default)]
+struct OfflineForm {
+    updates: Rc<Updates>,
+    loads: RefCell<Vec<servo::WebResourceLoad>>,
+}
+
+#[cfg(not(test))]
+impl WebViewDelegate for OfflineForm {
+    fn notify_accessibility_tree_update(&self, view: WebView, update: TreeUpdate) {
+        self.updates.notify_accessibility_tree_update(view, update);
+    }
+
+    fn load_web_resource(&self, _: WebView, load: servo::WebResourceLoad) {
+        self.loads.borrow_mut().push(load);
+    }
+}
+
+#[cfg(not(test))]
+pub(crate) fn verify_text_entry(multiprocess: bool) {
     use servo::{InputEvent, Key, KeyState, KeyboardEvent, NamedKey};
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let start = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let offline = Rc::new(OfflineForm::default());
+    let updates = offline.updates.clone();
+    let (listener, start, delegate): (_, _, Rc<dyn WebViewDelegate>) = if multiprocess {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        (Some(listener), url, updates.clone())
+    } else {
+        // AppContainer has no network capabilities. Serve the same fixture through Servo.
+        (
+            None,
+            Url::parse("https://form.invalid/").unwrap(),
+            offline.clone(),
+        )
+    };
     let expected = start.join("submit?other=&q=octane").unwrap();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
     let servo = ServoBuilder::default()
         .opts(servo::Opts {
-            multiprocess: true,
+            multiprocess,
             ..servo::Opts::default()
         })
         .preferences(Preferences {
@@ -71,9 +101,8 @@ fn verify_text_entry() {
             ..Preferences::default()
         })
         .build();
-    let updates = Rc::new(Updates::default());
     let view = WebViewBuilder::new(&servo, context)
-        .delegate(updates.clone())
+        .delegate(delegate)
         .url(start.clone())
         .build();
     view.set_accessibility_active(true);
@@ -91,38 +120,55 @@ fn verify_text_entry() {
     let deadline = Instant::now() + Duration::from_secs(15);
     while Instant::now() < deadline {
         servo.spin_event_loop();
-        if let Ok((mut stream, _)) = listener.accept() {
-            stream.set_nonblocking(false).unwrap();
-            stream
-                .set_read_timeout(Some(Duration::from_secs(2)))
-                .unwrap();
-            let mut lines = BufReader::new(&stream).lines();
-            let request = lines.next().unwrap().unwrap();
-            for line in lines {
-                if line.unwrap().is_empty() {
-                    break;
-                }
+        let mut response = |path: &str| match path {
+            "/" => {
+                "<!doctype html><form action='/submit'><input name=other aria-label='Other'><input type=text name=q aria-label='Query'><input disabled aria-label='Locked'><input readonly aria-label='Read only'><input type=submit></form>"
             }
-            let mut request = request.split_whitespace();
-            assert_eq!(request.next(), Some("GET"));
-            let body = match request.next().unwrap() {
-                "/" => {
-                    "<!doctype html><form action='/submit'><input name=other aria-label='Other'><input type=text name=q aria-label='Query'><input disabled aria-label='Locked'><input readonly aria-label='Read only'><input type=submit></form>"
+            "/favicon.ico" => "",
+            "/submit?other=&q=octane" => {
+                assert!(typed && !submitted);
+                submitted = true;
+                "<!doctype html><p>Confirmed</p><form action='/button'><button name=confirm value=yes aria-label='Confirm action'>Continue</button><button disabled formaction='/disabled'>Unavailable</button></form>"
+            }
+            "/button?confirm=yes" => {
+                assert!(button_action_sent && !button_clicked);
+                button_clicked = true;
+                "<!doctype html>Button confirmed"
+            }
+            path => panic!("unexpected request: {path}"),
+        };
+        if let Some(listener) = &listener {
+            if let Ok((mut stream, _)) = listener.accept() {
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut lines = BufReader::new(&stream).lines();
+                let request = lines.next().unwrap().unwrap();
+                for line in lines {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
                 }
-                "/favicon.ico" => "",
-                "/submit?other=&q=octane" => {
-                    assert!(typed && !submitted);
-                    submitted = true;
-                    "<!doctype html><p>Confirmed</p><form action='/button'><button name=confirm value=yes aria-label='Confirm action'>Continue</button><button disabled formaction='/disabled'>Unavailable</button></form>"
-                }
-                "/button?confirm=yes" => {
-                    assert!(button_action_sent && !button_clicked);
-                    button_clicked = true;
-                    "<!doctype html>Button confirmed"
-                }
-                path => panic!("unexpected request: {path}"),
-            };
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                let mut request = request.split_whitespace();
+                assert_eq!(request.next(), Some("GET"));
+                let body = response(request.next().unwrap());
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        } else {
+            for load in offline.loads.take() {
+                assert_eq!(load.request().method.as_str(), "GET");
+                let url = load.request().url.clone().into_url();
+                assert_eq!(url.origin(), start.origin());
+                let body = response(&url[url::Position::BeforePath..]);
+                let mut reply = servo::WebResourceResponse::new(url);
+                reply
+                    .headers
+                    .insert("content-type", "text/html".parse().unwrap());
+                let mut stream = load.intercept(reply);
+                stream.send_body_data(body.as_bytes().to_vec());
+                stream.finish();
+            }
         }
         for update in updates.0.take() {
             if !typed && target == Some((update.tree_id, update.focus)) {
