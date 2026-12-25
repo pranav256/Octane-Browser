@@ -14,6 +14,86 @@ use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 #[allow(dead_code)] // The standalone multiprocess probe has its own entry point.
 mod native_accessibility;
 
+#[cfg(servo_engine)]
+fn verify_paint() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use dpi::PhysicalSize;
+    use servo::{
+        LoadStatus, RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView,
+        WebViewBuilder, WebViewDelegate,
+    };
+    use url::Url;
+
+    struct Painter;
+    impl WebViewDelegate for Painter {
+        fn notify_new_frame_ready(&self, view: WebView) {
+            view.paint();
+        }
+    }
+
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(160, 96)).unwrap());
+    context.make_current().unwrap();
+    let servo = ServoBuilder::default().build();
+    let page = |left: &str, right: &str| {
+        Url::parse(&format!(
+            "data:text/html,<!doctype html><body style='margin:0;background:{right}'>\
+             <div style='width:80px;height:96px;background:{left}'></div>"
+        ))
+        .unwrap()
+    };
+    let first = page("red", "blue");
+    let view = WebViewBuilder::new(&servo, context)
+        .delegate(Rc::new(Painter))
+        .url(first.clone())
+        .build();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let spin = |stage| {
+        assert!(
+            Instant::now() < deadline,
+            "software frame timed out during {stage}: {:?} {:?}",
+            view.load_status(),
+            view.url()
+        );
+        servo.spin_event_loop();
+        std::thread::park_timeout(Duration::from_millis(2));
+    };
+    // Swapping the two halves detects a stale frame even when the color counts match.
+    for (url, red_first) in [(first, true), (page("blue", "red"), false)] {
+        if !red_first {
+            view.load(url.clone());
+        }
+        while view.url().as_ref() != Some(&url) || view.load_status() != LoadStatus::Complete {
+            spin("load");
+        }
+        let frame = Rc::new(Cell::new(None));
+        let result = frame.clone();
+        view.take_screenshot(None, move |image| result.set(Some(image)));
+        let image = loop {
+            if let Some(image) = frame.take() {
+                break image.expect("software frame unavailable");
+            }
+            spin("capture");
+        };
+        assert_eq!(image.dimensions(), (160, 96));
+        for (x, y, pixel) in image.enumerate_pixels() {
+            let expected = if (x < 80) == red_first {
+                [255, 0, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            assert_eq!(
+                pixel.0, expected,
+                "wrong frame at {x},{y} red_first={red_first}"
+            );
+        }
+        println!("software_frame=160x96 red_first={red_first} pixels=15360");
+    }
+}
+
 unsafe extern "C" {
     fn launch_child(path: *const u16, endpoint: *const u16, sandboxed: bool) -> i32;
     fn check_child(parent: u32, path: *const u16, pipe: usize, reply: usize) -> i32;
@@ -35,6 +115,7 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     match args[5].to_str().unwrap() {
         "engine" => native_accessibility::verify_stale_link(false),
         "form" => native_accessibility::verify_text_entry(false),
+        "paint" => verify_paint(),
         _ => panic!("unknown engine fixture"),
     }
     // SAFETY: the marker lives through the call; each inherited endpoint is consumed once.
@@ -87,18 +168,24 @@ fn main() -> ExitCode {
     if args.len() == 6 && (args[0] == "--child" || args[0] == "--sandbox-child") {
         return ExitCode::from(child(&args));
     }
-    assert_eq!(args.len(), 1, "expected the private marker path");
-    let marker = wide(&args[0]);
     #[cfg(servo_engine)]
-    let cases = [
-        ("engine", false),
-        ("engine", true),
-        ("form", false),
-        ("form", true),
-    ];
+    let cases: &[_] = match args.as_slice() {
+        [_] => &[
+            ("engine", false),
+            ("engine", true),
+            ("form", false),
+            ("form", true),
+        ],
+        [_, flag] if flag == "--paint" => &[("paint", false), ("paint", true)],
+        _ => panic!("expected a private marker path and optional --paint"),
+    };
     #[cfg(not(servo_engine))]
-    let cases = [("ipc", false), ("ipc", true)];
-    for (_case, sandboxed) in cases {
+    let cases = {
+        assert_eq!(args.len(), 1, "expected the private marker path");
+        &[("ipc", false), ("ipc", true)]
+    };
+    let marker = wide(&args[0]);
+    for &(_case, sandboxed) in cases {
         #[cfg(not(any(content_channel, servo_engine)))]
         let (server, name) = IpcOneShotServer::<IpcSender<u8>>::new().unwrap();
         #[cfg(servo_engine)]
@@ -118,6 +205,8 @@ fn main() -> ExitCode {
         let stage = match code {
             #[cfg(content_channel)]
             0 => "unprivileged_content_channel_created",
+            #[cfg(servo_engine)]
+            0 if name == "paint" => "single_process_servo_frames_verified_and_dropped",
             #[cfg(servo_engine)]
             0 if name == "form" => "single_process_servo_offline_form_confirmed_and_dropped",
             #[cfg(servo_engine)]

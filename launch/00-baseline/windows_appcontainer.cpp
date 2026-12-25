@@ -104,14 +104,16 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
                         GetTokenInformation(token, TokenIsAppContainer, &is_container, sizeof(is_container), &size);
         if (token)
             CloseHandle(token);
-        if (measured && (is_container != 0) == sandboxed && ResumeThread(child.hThread) != DWORD(-1) &&
-            WaitForSingleObject(child.hProcess, 5000) == WAIT_OBJECT_0)
+        const bool resumed = measured && (is_container != 0) == sandboxed && ResumeThread(child.hThread) != DWORD(-1);
+        const DWORD wait = resumed ? WaitForSingleObject(child.hProcess, 5000) : WAIT_FAILED;
+        if (wait == WAIT_OBJECT_0)
         {
             if (!GetExitCodeProcess(child.hProcess, &code))
                 code = 255;
         }
         else
         {
+            std::printf("child_resumed=%d wait_result=%lu\n", resumed, wait);
             TerminateProcess(child.hProcess, 255);
             WaitForSingleObject(child.hProcess, 5000);
         }
@@ -119,7 +121,10 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         if (!PeekNamedPipe(reply, nullptr, 0, nullptr, &available, nullptr) || available != sizeof(response) ||
             !ReadFile(reply, &response, sizeof(response), &received, nullptr) || received != sizeof(response) ||
             response != message + 1)
+        {
+            std::printf("completion_reply_invalid process_exit=%lu available=%lu received=%lu\n", code, available, received);
             code = 254;
+        }
         std::printf("container_expected=%d container_observed=%lu token_measured=%d child_exit=%lu\n", sandboxed,
                     is_container, measured, code);
         CloseHandle(child.hThread);
