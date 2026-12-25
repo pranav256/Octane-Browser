@@ -8,6 +8,7 @@ postcard rlibs, then native directories, to boot from a read-only preferences ma
 Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib]
 for the local-channel relay or multiprocess broker provider, respectively.
 Use --silent with the same libraries to hold a worker reply past its deadline.
+Use --typed-channels with those libraries to route independent namespace replies by ID.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
@@ -37,7 +38,7 @@ def run(*args: str | Path, timeout: int = 60) -> str:
 def main() -> int:
     source = Path(__file__).resolve()
     engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences")
-    channels = sys.argv[1] in ("--channels", "--relay", "--provider", "--silent")
+    channels = sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
     preferences = sys.argv[1] == "--preferences"
     if engine:
         probe = source.with_name("windows_preferences.rs") if preferences else source.with_suffix(".rs")
@@ -59,6 +60,8 @@ def main() -> int:
         if sys.argv[1] != "--channels":
             deps = Path(sys.argv[2]).resolve(strict=True)
             dependencies = ["--cfg", "servo_relay", "-L", f"dependency={deps}"]
+            if sys.argv[1] == "--typed-channels":
+                dependencies.extend(["--cfg", "typed_channels"])
             if sys.argv[1] in ("--provider", "--silent"):
                 dependencies.extend(["--cfg", "namespace_provider"])
             if sys.argv[1] == "--silent":

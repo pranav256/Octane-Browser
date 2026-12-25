@@ -2,8 +2,10 @@
 mod windows_frame;
 #[cfg(namespace_provider)]
 mod windows_namespace_pipe;
-#[cfg(servo_relay)]
+#[cfg(all(servo_relay, not(typed_channels)))]
 mod windows_relay;
+#[cfg(typed_channels)]
+mod windows_typed_channels;
 use std::ffi::OsStr;
 use std::fs::File;
 #[cfg(not(namespace_provider))]
@@ -12,8 +14,10 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::FromRawHandle;
 use std::process::ExitCode;
 use windows_frame::{FRAME, MAX, OK, frame};
-#[cfg(servo_relay)]
+#[cfg(all(servo_relay, not(typed_channels)))]
 use windows_relay::{broker, exercise};
+#[cfg(typed_channels)]
+use windows_typed_channels::{broker, exercise};
 
 const UNKNOWN: u8 = 1;
 #[cfg(not(servo_relay))]
@@ -35,6 +39,14 @@ unsafe extern "C" {
 
 fn wide(value: &OsStr) -> Vec<u16> {
     value.encode_wide().chain([0]).collect()
+}
+
+#[cfg(servo_relay)]
+fn initialize() {
+    servo_config::opts::initialize_options(servo_config::opts::Opts {
+        multiprocess: true,
+        ..Default::default()
+    });
 }
 
 #[cfg(not(servo_relay))]
@@ -192,7 +204,7 @@ fn main() -> ExitCode {
     assert_eq!(args[0], "--channels");
     let marker = wide(args[1].as_os_str());
     #[cfg(servo_relay)]
-    windows_relay::initialize();
+    initialize();
     for sandboxed in [false, true] {
         let (mut rx, mut tx, mut parent_tx, mut parent_rx) = (0, 0, 0, 0);
         // SAFETY: C++ initializes four owned pipe handles or closes every partial handle on error.
@@ -212,7 +224,13 @@ fn main() -> ExitCode {
         println!("sandboxed={sandboxed} child_result={result}");
         assert_eq!(result, 0);
         let broker_result = broker.join().unwrap();
-        if sandboxed && cfg!(all(servo_relay, not(namespace_provider))) {
+        if sandboxed
+            && cfg!(all(
+                servo_relay,
+                not(namespace_provider),
+                not(typed_channels)
+            ))
+        {
             assert_eq!(
                 broker_result.unwrap_err(),
                 "child disconnected with 1 pending replies"
@@ -221,7 +239,11 @@ fn main() -> ExitCode {
         } else {
             broker_result.unwrap();
         }
-        #[cfg(servo_relay)]
+        #[cfg(typed_channels)]
+        println!(
+            "sandboxed={sandboxed} typed_replies=3 reversed=true cancelled=1 stale_rejected=true broker_joined=true"
+        );
+        #[cfg(all(servo_relay, not(typed_channels)))]
         println!("sandboxed={sandboxed} namespace_relay=ok broker_joined=true");
         #[cfg(not(servo_relay))]
         println!(

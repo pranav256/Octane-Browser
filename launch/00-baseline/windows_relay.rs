@@ -8,7 +8,6 @@ use servo_base::id::{
     PipelineId, PipelineNamespace, PipelineNamespaceAllocator, PipelineNamespaceId,
     PipelineNamespaceRequest,
 };
-use servo_config::opts::{self, Opts};
 
 #[cfg(not(namespace_provider))]
 use super::request;
@@ -27,20 +26,13 @@ const EXHAUSTED: u8 = 7;
 const WAIT: Duration = Duration::from_secs(1);
 const RELEASE_LATE: u8 = 3;
 
-pub fn initialize() {
-    opts::initialize_options(Opts {
-        multiprocess: true,
-        ..Opts::default()
-    });
-}
-
 #[cfg(namespace_provider)]
 pub fn exercise(tx: File, rx: File) -> u8 {
     use std::io::ErrorKind;
     use std::time::Instant;
 
-    initialize();
-    assert!(opts::get().multiprocess);
+    super::initialize();
+    assert!(servo_config::opts::get().multiprocess);
     let source = servo_base::id::ScriptNamespaceSource::Broker;
     assert_eq!(
         source.configure().unwrap_err().kind(),
