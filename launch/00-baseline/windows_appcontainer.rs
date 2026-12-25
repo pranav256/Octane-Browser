@@ -35,13 +35,15 @@ fn verify_paint(reply: usize) {
     }
 
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(160, 96)).unwrap());
+    const WIDTH: u32 = 1280;
+    const HEIGHT: u32 = 720;
+    let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(WIDTH, HEIGHT)).unwrap());
     context.make_current().unwrap();
     let servo = ServoBuilder::default().build();
     let page = |left: &str, right: &str| {
         Url::parse(&format!(
             "data:text/html,<!doctype html><body style='margin:0;background:{right}'>\
-             <div style='width:80px;height:96px;background:{left}'></div>"
+             <div style='width:50vw;height:100vh;background:{left}'></div>"
         ))
         .unwrap()
     };
@@ -78,9 +80,9 @@ fn verify_paint(reply: usize) {
             }
             spin("capture");
         };
-        assert_eq!(image.dimensions(), (160, 96));
+        assert_eq!(image.dimensions(), (WIDTH, HEIGHT));
         for (x, y, pixel) in image.enumerate_pixels() {
-            let expected = if (x < 80) == red_first {
+            let expected = if (x < WIDTH / 2) == red_first {
                 [255, 0, 0, 255]
             } else {
                 [0, 0, 255, 255]
@@ -93,7 +95,10 @@ fn verify_paint(reply: usize) {
         let pixels = image.as_raw();
         // SAFETY: the synchronous write borrows the inherited reply handle and the live image.
         assert!(unsafe { send_frame(reply, pixels.as_ptr(), pixels.len().try_into().unwrap()) });
-        println!("software_frame=160x96 red_first={red_first} pixels=15360");
+        println!(
+            "software_frame={WIDTH}x{HEIGHT} red_first={red_first} pixels={}",
+            WIDTH * HEIGHT
+        );
     }
 }
 
@@ -121,6 +126,21 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
         "engine" => native_accessibility::verify_stale_link(false),
         "form" => native_accessibility::verify_text_entry(false),
         "paint" => verify_paint(reply),
+        mode @ ("paint-stall" | "paint-disconnect") => {
+            use std::os::windows::io::{FromRawHandle, OwnedHandle};
+            // Force the host to drain more than one pipe buffer before the fault.
+            let prefix = vec![0u8; 128 * 1024];
+            // SAFETY: this branch owns the inherited writer and never calls check_child.
+            let writer = unsafe { OwnedHandle::from_raw_handle(reply as *mut _) };
+            // SAFETY: the writer and prefix remain live through the synchronous write.
+            assert!(unsafe { send_frame(reply, prefix.as_ptr(), prefix.len() as u32) });
+            if mode == "paint-disconnect" {
+                drop(writer);
+            }
+            // Stay alive so the host must detect the closed pipe or enforce its deadline.
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            return 1;
+        }
         _ => panic!("unknown engine fixture"),
     }
     // SAFETY: the marker lives through the call; each inherited endpoint is consumed once.
@@ -181,7 +201,14 @@ fn main() -> ExitCode {
             ("form", false),
             ("form", true),
         ],
-        [_, flag] if flag == "--paint" => &[("paint", false), ("paint", true)],
+        [_, flag] if flag == "--paint" => &[
+            ("paint", false),
+            ("paint", true),
+            ("paint-disconnect", false),
+            ("paint-disconnect", true),
+            ("paint-stall", false),
+            ("paint-stall", true),
+        ],
         _ => panic!("expected a private marker path and optional --paint"),
     };
     #[cfg(not(servo_engine))]
@@ -207,6 +234,13 @@ fn main() -> ExitCode {
         });
         // SAFETY: both UTF-16 strings are NUL-terminated and live until the child exits.
         let code = unsafe { launch_child(marker.as_ptr(), endpoint.as_ptr(), sandboxed) };
+        #[cfg(servo_engine)]
+        if matches!(name, "paint-disconnect" | "paint-stall") {
+            let expected = if name == "paint-disconnect" { 253 } else { 252 };
+            assert_eq!(code, expected, "{name} sandboxed={sandboxed}");
+            println!("sandboxed={sandboxed} rejected={name} code={code}");
+            continue;
+        }
         let stage = match code {
             #[cfg(content_channel)]
             0 => "unprivileged_content_channel_created",

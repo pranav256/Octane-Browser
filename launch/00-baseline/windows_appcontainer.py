@@ -10,7 +10,8 @@ Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
 to run a whole single-process engine in a child, independently of the IPC bootstrap.
-Use --paint with the same libraries to check software frames across navigation instead.
+Use --paint with the same libraries to stream two 1280x720 software frames and
+check partial sender disconnects and stalls in normal and restricted children.
 Pass exact hashed rlib paths when the build directory contains multiple versions.
 """
 
