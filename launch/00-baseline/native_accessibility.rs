@@ -274,6 +274,16 @@ pub(crate) fn verify_text_entry(multiprocess: bool) {
 
 #[cfg(not(test))]
 pub(crate) fn verify_stale_link(multiprocess: bool) {
+    verify_stale_link_with_preferences(
+        multiprocess,
+        Preferences {
+            accessibility_enabled: true,
+            ..Preferences::default()
+        },
+    );
+}
+
+pub(crate) fn verify_stale_link_with_preferences(multiprocess: bool, preferences: Preferences) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
@@ -282,10 +292,7 @@ pub(crate) fn verify_stale_link(multiprocess: bool) {
             multiprocess,
             ..servo::Opts::default()
         })
-        .preferences(Preferences {
-            accessibility_enabled: true,
-            ..Preferences::default()
-        })
+        .preferences(preferences)
         .build();
     let updates = Rc::new(Updates::default());
     let first =

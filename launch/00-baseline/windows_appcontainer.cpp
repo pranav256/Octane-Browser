@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <string>
 #include <vector>
@@ -208,7 +209,7 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         return 4;
     }
     HANDLE allowed[] = {input, writer, rx, tx};
-    const size_t allowed_bytes = rx ? sizeof(allowed) : 2 * sizeof(HANDLE);
+    const size_t allowed_bytes = (2 + (rx != nullptr) + (tx != nullptr)) * sizeof(HANDLE);
     const std::wstring command = L"\"" + std::wstring(executable) +
                                  (sandboxed ? L"\" --sandbox-child " : L"\" --child ") +
                                  std::to_wstring(GetCurrentProcessId()) + L" \"" + path + L"\" " +
@@ -357,6 +358,47 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
 extern "C" int launch_child(const wchar_t *path, const wchar_t *endpoint, bool sandboxed)
 {
     return launch(path, endpoint, sandboxed, nullptr, nullptr);
+}
+
+extern "C" int launch_preferences(const wchar_t *path, const uint8_t *data, DWORD size, bool sandboxed)
+{
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr);
+    if (!section)
+        return 70;
+    void *view = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size);
+    if (!view)
+    {
+        CloseHandle(section);
+        return 71;
+    }
+    std::memcpy(view, data, size);
+    // Reduce access inside the parent, then discard its writable handle before launch.
+    HANDLE reader = nullptr;
+    HANDLE self = GetCurrentProcess();
+    const bool ready = UnmapViewOfFile(view) &&
+                       DuplicateHandle(self, section, self, &reader, FILE_MAP_READ, TRUE, 0);
+    CloseHandle(section);
+    if (!ready)
+        return 72;
+    const auto args = std::to_wstring(reinterpret_cast<uintptr_t>(reader)) + L" " + std::to_wstring(size);
+    const int result = launch(path, args.c_str(), sandboxed, reader, nullptr);
+    CloseHandle(reader);
+    return result;
+}
+
+extern "C" bool read_preferences(uintptr_t handle, uint8_t *data, DWORD size)
+{
+    HANDLE reader = reinterpret_cast<HANDLE>(handle);
+    void *writable = MapViewOfFile(reader, FILE_MAP_WRITE, 0, 0, size);
+    const bool denied = !writable && GetLastError() == ERROR_ACCESS_DENIED;
+    if (writable)
+        UnmapViewOfFile(writable);
+    const void *view = MapViewOfFile(reader, FILE_MAP_READ, 0, 0, size);
+    CloseHandle(reader);
+    if (!view)
+        return false;
+    std::memcpy(data, view, size);
+    return UnmapViewOfFile(view) && denied;
 }
 
 extern "C" int create_channel_pipes(HANDLE *child_rx, HANDLE *child_tx, HANDLE *parent_tx, HANDLE *parent_rx)

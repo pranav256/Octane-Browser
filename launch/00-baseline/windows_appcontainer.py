@@ -3,6 +3,8 @@
 Use the same Rust toolchain as the fork build. Exit 1 means the IPC round trip
 failed, even if the separate inherited pipe and containment checks passed.
 Use --channels instead of an rlib to test the standalone broker ID protocol.
+Use --preferences with the four --engine libraries followed by servo_config and
+postcard rlibs, then native directories, to boot from a read-only preferences map.
 Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib]
 for the local-channel relay or multiprocess broker provider, respectively.
 Use --silent with the same libraries to hold a worker reply past its deadline.
@@ -34,18 +36,22 @@ def run(*args: str | Path, timeout: int = 60) -> str:
 
 def main() -> int:
     source = Path(__file__).resolve()
-    engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack")
+    engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences")
     channels = sys.argv[1] in ("--channels", "--relay", "--provider", "--silent")
+    preferences = sys.argv[1] == "--preferences"
     if engine:
-        probe = source.with_suffix(".rs")
+        probe = source.with_name("windows_preferences.rs") if preferences else source.with_suffix(".rs")
         deps = Path(sys.argv[2]).resolve(strict=True).parent
         dependencies = ["--cfg", "servo_engine", "-L", f"dependency={deps}", "-C", "link-arg=/DEBUG:NONE"]
-        for index, name in enumerate(("servo", "dpi", "url", "rustls"), start=2):
+        libraries = ("servo", "dpi", "url", "rustls")
+        if preferences:
+            libraries += ("servo_config", "postcard")
+        for index, name in enumerate(libraries, start=2):
             lib = Path(sys.argv[index]).resolve(strict=True)
             if lib.parent != deps or not lib.match(f"lib{name}-*.rlib"):
                 raise ValueError(f"Expected a {name} rlib from {deps}")
             dependencies.extend(["--extern", f"{name}={lib}"])
-        for folder in sys.argv[6:]:
+        for folder in sys.argv[2 + len(libraries):]:
             dependencies.extend(["-L", f"native={Path(folder).resolve(strict=True)}"])
     elif channels:
         probe = source.with_name("windows_channels.rs")
