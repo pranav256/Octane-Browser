@@ -28,6 +28,7 @@ use windows_namespace_pipe::{
 
 const MODE: &str = "OCTANE_WORKER_PROBE";
 const REJECTION: &str = "script namespace broker not configured: NotConnected";
+const BOOTSTRAP_FAILURE: &str = "Content process startup failed: Disconnected";
 static BROKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
 
 fn disconnect_at(mode: &str) -> Option<usize> {
@@ -105,7 +106,12 @@ struct Startup(Cell<bool>);
 
 impl WebViewDelegate for Startup {
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
-        assert_eq!(reason, REJECTION);
+        let mode = std::env::var(MODE).unwrap();
+        if mode == "early-exit-notify" {
+            assert_eq!(reason, BOOTSTRAP_FAILURE);
+        } else {
+            assert_eq!(reason, REJECTION);
+        }
         self.0.set(true);
     }
 }
@@ -156,6 +162,8 @@ fn main() {
                 "shared-manager-disconnect",
                 "missing",
                 "missing-notify",
+                "early-exit",
+                "early-exit-notify",
             ] {
                 let output = Command::new(std::env::current_exe().unwrap())
                     .arg("--page")
@@ -167,13 +175,15 @@ fn main() {
                 assert!(trace.contains("content process "));
                 assert!(!trace.contains("panicked at"));
                 assert!(!trace.contains("worker timeout"));
-                if mode.starts_with("missing") {
-                    assert_eq!(output.status.code(), Some(i32::from(mode == "missing")));
-                    assert_eq!(
-                        trace.contains("embedder notified"),
-                        mode == "missing-notify"
-                    );
-                    assert!(trace.contains(REJECTION));
+                if mode.starts_with("missing") || mode.starts_with("early-exit") {
+                    let notify = mode.ends_with("-notify");
+                    assert_eq!(output.status.code(), Some(i32::from(!notify)));
+                    assert_eq!(trace.contains("embedder notified"), notify);
+                    if mode.starts_with("early-exit") {
+                        assert!(trace.contains("exiting before connect"));
+                    } else {
+                        assert!(trace.contains(REJECTION));
+                    }
                     assert!(!trace.contains("worker namespace "));
                     assert!(!trace.contains("result:40"));
                     continue;
@@ -227,6 +237,10 @@ fn main() {
         [flag, token] if flag == "--content-process" => {
             eprintln!("content process {}", std::process::id());
             let mode = std::env::var(MODE).unwrap();
+            if mode.starts_with("early-exit") {
+                eprintln!("exiting before connect");
+                std::process::exit(36);
+            }
             if uses_broker(&mode) {
                 let mut allocate = provider(
                     io::stdout()
@@ -282,7 +296,7 @@ fn run_page() {
         .opts(servo::Opts {
             multiprocess: true,
             brokered_script_namespaces: uses_broker(&mode) || mode.starts_with("missing"),
-            hard_fail: mode != "missing-notify",
+            hard_fail: !mode.ends_with("-notify"),
             ..servo::Opts::default()
         })
         .build();
@@ -304,7 +318,10 @@ fn run_page() {
     loop {
         servo.spin_event_loop();
         if startup.0.get() {
-            assert_eq!(mode, "missing-notify");
+            assert!(matches!(
+                mode.as_str(),
+                "missing-notify" | "early-exit-notify"
+            ));
             eprintln!("embedder notified");
             return;
         }
