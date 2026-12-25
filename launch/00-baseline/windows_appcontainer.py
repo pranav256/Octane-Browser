@@ -12,6 +12,7 @@ Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ..
 to run a whole single-process engine in a child, independently of the IPC bootstrap.
 Use --paint with the same libraries to stream two 1280x720 software frames and
 check partial sender disconnects and stalls in normal and restricted children.
+Use --paint-ack to check live frame acknowledgements, paused readers and missing or stale replies.
 Pass exact hashed rlib paths when the build directory contains multiple versions.
 """
 
@@ -33,7 +34,7 @@ def run(*args: str | Path, timeout: int = 60) -> str:
 
 def main() -> int:
     source = Path(__file__).resolve()
-    engine = sys.argv[1] in ("--engine", "--paint")
+    engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack")
     channels = sys.argv[1] in ("--channels", "--relay", "--provider", "--silent")
     if engine:
         probe = source.with_suffix(".rs")
@@ -106,9 +107,9 @@ def main() -> int:
         run("icacls.exe", exe, "/grant:r", "*S-1-15-2-1:(RX)")
         run("icacls.exe", marker, "/grant:r", f"*{owner}:(F)", "/inheritance:r")
         args = [exe, "--channels", marker] if channels else [exe, marker]
-        if sys.argv[1] == "--paint":
-            args.append("--paint")
-        return subprocess.run(args, cwd=root, timeout=30).returncode
+        if sys.argv[1] in ("--paint", "--paint-ack"):
+            args.append(sys.argv[1])
+        return subprocess.run(args, cwd=root, timeout=50 if sys.argv[1] == "--paint-ack" else 30).returncode
 
 
 if __name__ == "__main__":

@@ -8,13 +8,15 @@
 #include <string>
 #include <vector>
 
+constexpr DWORD completion_challenge = 0x4f43544e;
+
 extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, uintptr_t reply)
 {
     DWORD message = 0, bytes = 0;
     HANDLE input = reinterpret_cast<HANDLE>(pipe);
     BOOL read = ReadFile(input, &message, sizeof(message), &bytes, nullptr);
     CloseHandle(input);
-    if (!read || bytes != sizeof(message) || message != 0x4f43544e)
+    if (!read || bytes != sizeof(message) || message != completion_challenge)
         return 1;
     HANDLE output = reinterpret_cast<HANDLE>(reply);
     message += 1;
@@ -59,20 +61,63 @@ extern "C" DWORD test_pipe(bool local)
     return error;
 }
 
-extern "C" bool send_frame(uintptr_t reply, const uint8_t *pixels, DWORD length)
-{
-    DWORD written = 0;
-    return WriteFile(reinterpret_cast<HANDLE>(reply), pixels, length, &written, nullptr) && written == length;
-}
-
 constexpr DWORD width = 1280, height = 720;
 constexpr DWORD frame_bytes = width * height * 4;
 constexpr DWORD pipe_bytes = 64 * 1024;
 static_assert(frame_bytes > pipe_bytes);
 
-enum class FrameResult : DWORD { Complete = 0, Timeout = 252, Disconnected = 253, Invalid = 254 };
+// The child must be able to leave even if the host is alive but no longer reading.
+extern "C" uint8_t send_frame(uintptr_t pipe, uintptr_t reply, const uint8_t *pixels, DWORD length, DWORD sequence)
+{
+    HANDLE output = reinterpret_cast<HANDLE>(reply);
+    HANDLE input = reinterpret_cast<HANDLE>(pipe);
+    DWORD mode = PIPE_NOWAIT;
+    if (!SetNamedPipeHandleState(output, &mode, nullptr, nullptr))
+        return 44;
+    const auto start = GetTickCount64();
+    const auto deadline = start + 1500;
+    DWORD offset = 0;
+    while (offset < length)
+    {
+        if (GetTickCount64() >= deadline)
+        {
+            std::printf("frame_write_timeout=%lu sent=%lu elapsed_ms=%llu\n", sequence, offset, GetTickCount64() - start);
+            return 41;
+        }
+        DWORD written = 0;
+        const DWORD count = length - offset < pipe_bytes ? length - offset : pipe_bytes;
+        if (!WriteFile(output, pixels + offset, count, &written, nullptr))
+            return 44;
+        offset += written;
+        if (!written)
+            Sleep(1);
+    }
+    if (!sequence) // The partial-sender controls stop before completing a frame.
+        return 0;
+    while (GetTickCount64() < deadline)
+    {
+        DWORD available = 0;
+        if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr))
+            return 44;
+        if (available < sizeof(DWORD))
+        {
+            Sleep(1);
+            continue;
+        }
+        DWORD ack = 0, received = 0;
+        if (!ReadFile(input, &ack, sizeof(ack), &received, nullptr) || received != sizeof(ack))
+            return 44;
+        std::printf("frame_ack_expected=%lu received=%lu\n", sequence, ack);
+        return ack == sequence ? 0 : 43;
+    }
+    std::printf("frame_ack_timeout=%lu elapsed_ms=%llu\n", sequence, GetTickCount64() - start);
+    return 42;
+}
 
-static FrameResult read_frames(HANDLE reply, ULONGLONG deadline, DWORD &total)
+enum class FrameResult : DWORD { Complete = 0, AwaitCancellation, Timeout = 252, Disconnected = 253, Invalid = 254 };
+
+static FrameResult read_frames(HANDLE reply, HANDLE feedback, HANDLE child, const wchar_t *endpoint,
+                               ULONGLONG deadline, DWORD &total)
 {
     DWORD capacity = 0;
     if (!GetNamedPipeInfo(reply, nullptr, nullptr, &capacity, nullptr) || !capacity || capacity >= frame_bytes)
@@ -80,7 +125,7 @@ static FrameResult read_frames(HANDLE reply, ULONGLONG deadline, DWORD &total)
     std::printf("frame_bytes=%lu pipe_bytes=%lu\n", frame_bytes, capacity);
     std::vector<uint8_t> frame(frame_bytes);
     DWORD reads = 0;
-    for (int page = 0; page < 2; ++page)
+    for (DWORD page = 0; page < 2; ++page)
     {
         DWORD offset = 0;
         while (offset < frame_bytes)
@@ -112,10 +157,24 @@ static FrameResult read_frames(HANDLE reply, ULONGLONG deadline, DWORD &total)
             if (frame[i] != (red ? 255 : 0) || frame[i + 1] != 0 || frame[i + 2] != (red ? 0 : 255) ||
                 frame[i + 3] != 255)
             {
-                std::printf("frame_mismatch page=%d pixel=%zu\n", page, i / 4);
+                std::printf("frame_mismatch page=%lu pixel=%zu\n", page, i / 4);
                 return FrameResult::Invalid;
             }
         }
+        if (GetTickCount64() >= deadline || WaitForSingleObject(child, 0) != WAIT_TIMEOUT)
+            return FrameResult::Invalid;
+        if (page == 0 && std::wcscmp(endpoint, L"paint-no-ack") == 0)
+            return FrameResult::AwaitCancellation;
+        const bool stale = page == 1 && std::wcscmp(endpoint, L"paint-stale-ack") == 0;
+        // Deliver the final ACK and teardown challenge together, in wire order.
+        const DWORD packet[] = {stale ? 1UL : page + 1, completion_challenge};
+        const DWORD size = page == 1 && !stale ? sizeof(packet) : sizeof(DWORD);
+        DWORD written = 0;
+        if (!WriteFile(feedback, packet, size, &written, nullptr) || written != size)
+            return FrameResult::Invalid;
+        std::printf("frame_verified=%lu ack_sent=%lu child_alive=1\n", page + 1, packet[0]);
+        if (stale || (page == 0 && std::wcscmp(endpoint, L"paint-no-read") == 0))
+            return FrameResult::AwaitCancellation;
     }
     std::printf("frame_payload_reads=%lu\n", reads);
     return FrameResult::Complete;
@@ -131,20 +190,21 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
     HANDLE input, output;
     if (!CreatePipe(&input, &output, &inherit, 0))
         return 4;
-    DWORD message = 0x4f43544e, bytes_written = 0;
-    BOOL sent = WriteFile(output, &message, sizeof(message), &bytes_written, nullptr);
-    CloseHandle(output);
-    if (!sent || bytes_written != sizeof(message))
+    const bool fault = std::wcscmp(endpoint, L"paint-stall") == 0 || std::wcscmp(endpoint, L"paint-disconnect") == 0;
+    const bool paint = std::wcscmp(endpoint, L"paint") == 0 || std::wcsncmp(endpoint, L"paint-", 6) == 0;
+    DWORD bytes_written = 0;
+    if (!paint && (!WriteFile(output, &completion_challenge, sizeof(DWORD), &bytes_written, nullptr) ||
+                   bytes_written != sizeof(DWORD)))
     {
         CloseHandle(input);
+        CloseHandle(output);
         return 4;
     }
     HANDLE reply, writer;
-    const bool fault = std::wcscmp(endpoint, L"paint-stall") == 0 || std::wcscmp(endpoint, L"paint-disconnect") == 0;
-    const bool paint = fault || std::wcscmp(endpoint, L"paint") == 0;
     if (!CreatePipe(&reply, &writer, &inherit, paint ? pipe_bytes : 0))
     {
         CloseHandle(input);
+        CloseHandle(output);
         return 4;
     }
     HANDLE allowed[] = {input, writer, rx, tx};
@@ -179,11 +239,14 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         const auto deadline = start + 5000;
         const bool resumed = measured && (is_container != 0) == sandboxed && ResumeThread(child.hThread) != DWORD(-1);
         DWORD total = 0;
-        const auto frames = resumed && paint ? read_frames(reply, deadline, total) : FrameResult::Complete;
+        const auto frames = resumed && paint ? read_frames(reply, output, child.hProcess, endpoint, deadline, total)
+                                             : FrameResult::Complete;
+        const bool cancelling = frames == FrameResult::AwaitCancellation;
+        const bool wait_for_exit = frames == FrameResult::Complete || cancelling;
         const auto now = GetTickCount64();
         const DWORD remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
         DWORD wait = WAIT_FAILED;
-        if (resumed && frames == FrameResult::Complete)
+        if (resumed && wait_for_exit)
             wait = remaining ? WaitForSingleObject(child.hProcess, remaining) : WAIT_TIMEOUT;
         if (wait == WAIT_OBJECT_0)
         {
@@ -192,22 +255,33 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         }
         else
         {
-            if (frames == FrameResult::Complete)
+            if (wait_for_exit)
                 std::printf("child_resumed=%d wait_result=%lu\n", resumed, wait);
             TerminateProcess(child.hProcess, 255);
             const DWORD cleanup = WaitForSingleObject(child.hProcess, 5000);
             // A failure before the deliberate 128 KiB prefix is not the injected fault.
-            if (frames != FrameResult::Complete && cleanup == WAIT_OBJECT_0 && (!fault || total == 128 * 1024))
+            if (!wait_for_exit && cleanup == WAIT_OBJECT_0 && (!fault || total == 128 * 1024))
                 code = static_cast<DWORD>(frames);
         }
         DWORD available = 0, received = 0, response = 0;
-        if (frames != FrameResult::Complete)
+        if (cancelling)
+        {
+            // A watchdog kill, early exit, or unsolicited next frame must never pass a control.
+            const bool stopped = std::wcscmp(endpoint, L"paint-no-read") == 0;
+            const bool peeked = PeekNamedPipe(reply, nullptr, 0, nullptr, &available, nullptr) != 0;
+            if (wait != WAIT_OBJECT_0 || (!peeked && GetLastError() != ERROR_BROKEN_PIPE) ||
+                available != (stopped ? pipe_bytes : 0) || code == 0)
+                code = 254;
+            std::printf("cancel_exit=%lu queued=%lu consumed=%lu elapsed_ms=%llu\n", code, available, total,
+                        GetTickCount64() - start);
+        }
+        else if (frames != FrameResult::Complete)
         {
             std::printf("frame_rejected=%lu bytes=%lu elapsed_ms=%llu\n", code, total, GetTickCount64() - start);
         }
         else if (!PeekNamedPipe(reply, nullptr, 0, nullptr, &available, nullptr) || available != sizeof(response) ||
                  !ReadFile(reply, &response, sizeof(response), &received, nullptr) || received != sizeof(response) ||
-                 response != message + 1)
+                 response != completion_challenge + 1)
         {
             std::printf("completion_reply_invalid process_exit=%lu available=%lu received=%lu\n", code, available, received);
             code = 254;
@@ -232,6 +306,7 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         {
             std::printf("profile_error=0x%08lX\n", static_cast<unsigned long>(created));
             CloseHandle(input);
+            CloseHandle(output);
             CloseHandle(reply);
             CloseHandle(writer);
             return 5;
@@ -264,6 +339,7 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         DeleteProcThreadAttributeList(sandbox.lpAttributeList);
     }
     CloseHandle(input);
+    CloseHandle(output);
     CloseHandle(reply);
     if (writer)
         CloseHandle(writer);

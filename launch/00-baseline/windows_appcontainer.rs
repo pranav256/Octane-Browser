@@ -15,7 +15,7 @@ use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 mod native_accessibility;
 
 #[cfg(servo_engine)]
-fn verify_paint(reply: usize) {
+fn verify_paint(pipe: usize, reply: usize) -> u8 {
     use std::cell::Cell;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -64,8 +64,9 @@ fn verify_paint(reply: usize) {
         std::thread::park_timeout(Duration::from_millis(2));
     };
     // Swapping the two halves detects a stale frame even when the color counts match.
-    for (url, red_first) in [(first, true), (page("blue", "red"), false)] {
-        if !red_first {
+    for (sequence, url) in [(1, first), (2, page("blue", "red"))] {
+        let red_first = sequence == 1;
+        if sequence == 2 {
             view.load(url.clone());
         }
         while view.url().as_ref() != Some(&url) || view.load_status() != LoadStatus::Complete {
@@ -93,18 +94,30 @@ fn verify_paint(reply: usize) {
             );
         }
         let pixels = image.as_raw();
-        // SAFETY: the synchronous write borrows the inherited reply handle and the live image.
-        assert!(unsafe { send_frame(reply, pixels.as_ptr(), pixels.len().try_into().unwrap()) });
+        // SAFETY: both inherited handles and the image stay live through the ACK wait.
+        let status = unsafe {
+            send_frame(
+                pipe,
+                reply,
+                pixels.as_ptr(),
+                pixels.len().try_into().unwrap(),
+                sequence,
+            )
+        };
+        if status != 0 {
+            return status;
+        }
         println!(
             "software_frame={WIDTH}x{HEIGHT} red_first={red_first} pixels={}",
             WIDTH * HEIGHT
         );
     }
+    0
 }
 
 unsafe extern "C" {
     #[cfg(servo_engine)]
-    fn send_frame(reply: usize, pixels: *const u8, length: u32) -> bool;
+    fn send_frame(pipe: usize, reply: usize, pixels: *const u8, length: u32, sequence: u32) -> u8;
     fn launch_child(path: *const u16, endpoint: *const u16, sandboxed: bool) -> i32;
     fn check_child(parent: u32, path: *const u16, pipe: usize, reply: usize) -> i32;
     fn test_pipe(local: bool) -> u32;
@@ -125,7 +138,12 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     match args[5].to_str().unwrap() {
         "engine" => native_accessibility::verify_stale_link(false),
         "form" => native_accessibility::verify_text_entry(false),
-        "paint" => verify_paint(reply),
+        "paint" | "paint-no-read" | "paint-no-ack" | "paint-stale-ack" => {
+            let status = verify_paint(pipe, reply);
+            if status != 0 {
+                return status;
+            }
+        }
         mode @ ("paint-stall" | "paint-disconnect") => {
             use std::os::windows::io::{FromRawHandle, OwnedHandle};
             // Force the host to drain more than one pipe buffer before the fault.
@@ -133,7 +151,10 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
             // SAFETY: this branch owns the inherited writer and never calls check_child.
             let writer = unsafe { OwnedHandle::from_raw_handle(reply as *mut _) };
             // SAFETY: the writer and prefix remain live through the synchronous write.
-            assert!(unsafe { send_frame(reply, prefix.as_ptr(), prefix.len() as u32) });
+            assert_eq!(
+                unsafe { send_frame(pipe, reply, prefix.as_ptr(), prefix.len() as u32, 0) },
+                0
+            );
             if mode == "paint-disconnect" {
                 drop(writer);
             }
@@ -209,7 +230,17 @@ fn main() -> ExitCode {
             ("paint-stall", false),
             ("paint-stall", true),
         ],
-        _ => panic!("expected a private marker path and optional --paint"),
+        [_, flag] if flag == "--paint-ack" => &[
+            ("paint", false),
+            ("paint", true),
+            ("paint-no-ack", false),
+            ("paint-no-ack", true),
+            ("paint-no-read", false),
+            ("paint-no-read", true),
+            ("paint-stale-ack", false),
+            ("paint-stale-ack", true),
+        ],
+        _ => panic!("expected a private marker path and optional --paint or --paint-ack"),
     };
     #[cfg(not(servo_engine))]
     let cases = {
@@ -235,8 +266,14 @@ fn main() -> ExitCode {
         // SAFETY: both UTF-16 strings are NUL-terminated and live until the child exits.
         let code = unsafe { launch_child(marker.as_ptr(), endpoint.as_ptr(), sandboxed) };
         #[cfg(servo_engine)]
-        if matches!(name, "paint-disconnect" | "paint-stall") {
-            let expected = if name == "paint-disconnect" { 253 } else { 252 };
+        if let Some(expected) = match name {
+            "paint-disconnect" => Some(253),
+            "paint-stall" => Some(252),
+            "paint-no-read" => Some(41),
+            "paint-no-ack" => Some(42),
+            "paint-stale-ack" => Some(43),
+            _ => None,
+        } {
             assert_eq!(code, expected, "{name} sandboxed={sandboxed}");
             println!("sandboxed={sandboxed} rejected={name} code={code}");
             continue;
