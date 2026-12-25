@@ -2,7 +2,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use servo_base::generic_channel::{self, GenericReceiver};
 use servo_base::id::{
@@ -10,11 +10,14 @@ use servo_base::id::{
     PipelineNamespaceRequest,
 };
 
+use super::windows_namespace_pipe::{DEADLINE, wait_for_frame};
 use super::{BAD_ID, FRAME, MAX, OK, TOO_LARGE, UNKNOWN, frame, request};
 
 const ALLOCATE: u8 = 1;
 const RECEIVE: u8 = 2;
 const CANCEL: u8 = 3;
+const RECEIVE_LATE: u8 = 4;
+const RELEASE: u8 = 5;
 const STOP: u8 = 255;
 const FULL: u8 = 5;
 const WAIT: Duration = Duration::from_secs(1);
@@ -48,13 +51,18 @@ pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
                 pending.insert(next_id, receiver);
                 frame(OK, next_id, &[])
             }
-            RECEIVE | CANCEL => match pending.remove(&id) {
+            RECEIVE | RECEIVE_LATE | CANCEL => match pending.remove(&id) {
                 None => frame(UNKNOWN, id, &[]),
                 Some(_) if command[0] == CANCEL => frame(OK, id, &[]),
                 Some(receiver) => {
                     let value = receiver
                         .try_recv_timeout(WAIT)
                         .map_err(|_| "missing reply")?;
+                    if command[0] == RECEIVE_LATE {
+                        let mut release = [0; FRAME];
+                        input.read_exact(&mut release).map_err(|e| e.to_string())?;
+                        assert_eq!(release, frame(RELEASE, id, &[]));
+                    }
                     frame(OK, id, &value.0.to_le_bytes())
                 }
             },
@@ -103,22 +111,31 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     assert_eq!(exchange(CANCEL, cancelled, 0), frame(OK, cancelled, &[]));
     let fresh = allocate(exchange(ALLOCATE, 0, 0));
     assert!(first < second && second < cancelled && cancelled < fresh);
-    let mut replies = [cancelled, fresh].into_iter();
+    let late = allocate(exchange(ALLOCATE, 0, 0));
+    // Only the fixture keeps duplicate ends to release and inspect the withheld reply.
+    let mut release = tx.try_clone().unwrap();
+    let mut observe = rx.try_clone().unwrap();
+    let mut replies = [cancelled, fresh, late, late].into_iter();
+    let mut connection = Some((tx, rx));
     PipelineNamespace::set_installer_broker(move || {
+        // Retire the pipe pair on incomplete or invalid replies, even if the next ID matches.
+        let (mut tx, mut rx) = connection.take().ok_or(ErrorKind::NotConnected)?;
         let id = replies.next().ok_or(ErrorKind::NotConnected)?;
-        let response = request(&mut tx, &mut rx, RECEIVE, id, &[], 0);
+        let op = if id == late { RECEIVE_LATE } else { RECEIVE };
+        let deadline = Instant::now() + DEADLINE;
+        tx.write_all(&frame(op, id, &[]))?;
+        wait_for_frame(&rx, deadline)?;
+        let mut response = [0; FRAME];
+        rx.read_exact(&mut response)?;
         if response == frame(UNKNOWN, id, &[]) {
+            connection = Some((tx, rx));
             return Err(ErrorKind::NotFound.into());
         }
         let bytes: [u8; 4] = response[9..13].try_into().unwrap();
         if response != frame(OK, id, &bytes) {
             return Err(ErrorKind::InvalidData.into());
         }
-        assert_eq!(
-            request(&mut tx, &mut rx, STOP, 0, &[], 0),
-            frame(OK, 0, &[])
-        );
-        assert_eq!(rx.read(&mut [0])?, 0);
+        connection = Some((tx, rx));
         Ok(PipelineNamespaceId(u32::from_le_bytes(bytes)))
     })
     .unwrap();
@@ -138,5 +155,33 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
         (PipelineNamespaceId(5), 1)
     );
     println!("stale_install_unset=true worker_pipeline={pipeline:?}");
+    let failed_install = || {
+        std::thread::spawn(|| {
+            let error = PipelineNamespace::try_auto_install().unwrap_err();
+            servo_base::id::PIPELINE_NAMESPACE.with(|slot| assert!(slot.get().is_none()));
+            error.kind()
+        })
+        .join()
+        .unwrap()
+    };
+    let start = Instant::now();
+    assert_eq!(failed_install(), ErrorKind::TimedOut);
+    let elapsed = start.elapsed();
+    assert!((DEADLINE..WAIT).contains(&elapsed));
+    release.write_all(&frame(RELEASE, late, &[])).unwrap();
+    wait_for_frame(&observe, Instant::now() + WAIT).unwrap();
+    assert_eq!(failed_install(), ErrorKind::NotConnected);
+    let mut response = [0; FRAME];
+    observe.read_exact(&mut response).unwrap();
+    assert_eq!(response, frame(OK, late, &6u32.to_le_bytes()));
+    assert_eq!(
+        request(&mut release, &mut observe, STOP, 0, &[], 0),
+        frame(OK, 0, &[])
+    );
+    assert_eq!(observe.read(&mut [0]).unwrap(), 0);
+    println!(
+        "timeout_us={} late_namespace=6 reused=false",
+        elapsed.as_micros()
+    );
     0
 }

@@ -1,6 +1,7 @@
 //! Exercise broker-owned logical channels over two pre-created AppContainer pipes.
 mod windows_frame;
-#[cfg(namespace_provider)]
+#[cfg(any(namespace_provider, typed_channels))]
+#[cfg_attr(typed_channels, allow(dead_code))] // The typed installer shares only the frame deadline.
 mod windows_namespace_pipe;
 #[cfg(all(servo_relay, not(typed_channels)))]
 mod windows_relay;
