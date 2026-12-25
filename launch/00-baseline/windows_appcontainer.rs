@@ -15,7 +15,7 @@ use ipc_channel::ipc::{IpcOneShotServer, IpcSender};
 mod native_accessibility;
 
 #[cfg(servo_engine)]
-fn verify_paint() {
+fn verify_paint(reply: usize) {
     use std::cell::Cell;
     use std::rc::Rc;
     use std::time::{Duration, Instant};
@@ -90,11 +90,16 @@ fn verify_paint() {
                 "wrong frame at {x},{y} red_first={red_first}"
             );
         }
+        let pixels = image.as_raw();
+        // SAFETY: the synchronous write borrows the inherited reply handle and the live image.
+        assert!(unsafe { send_frame(reply, pixels.as_ptr(), pixels.len().try_into().unwrap()) });
         println!("software_frame=160x96 red_first={red_first} pixels=15360");
     }
 }
 
 unsafe extern "C" {
+    #[cfg(servo_engine)]
+    fn send_frame(reply: usize, pixels: *const u8, length: u32) -> bool;
     fn launch_child(path: *const u16, endpoint: *const u16, sandboxed: bool) -> i32;
     fn check_child(parent: u32, path: *const u16, pipe: usize, reply: usize) -> i32;
     fn test_pipe(local: bool) -> u32;
@@ -115,7 +120,7 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     match args[5].to_str().unwrap() {
         "engine" => native_accessibility::verify_stale_link(false),
         "form" => native_accessibility::verify_text_entry(false),
-        "paint" => verify_paint(),
+        "paint" => verify_paint(reply),
         _ => panic!("unknown engine fixture"),
     }
     // SAFETY: the marker lives through the call; each inherited endpoint is consumed once.

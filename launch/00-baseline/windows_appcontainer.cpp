@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cwchar>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,37 @@ extern "C" DWORD test_pipe(bool local)
     return error;
 }
 
+extern "C" bool send_frame(uintptr_t reply, const uint8_t *pixels, DWORD length)
+{
+    DWORD written = 0;
+    return WriteFile(reinterpret_cast<HANDLE>(reply), pixels, length, &written, nullptr) && written == length;
+}
+
+constexpr DWORD frame_bytes = 160 * 96 * 4;
+
+static bool read_frames(HANDLE reply)
+{
+    std::vector<uint8_t> frame(frame_bytes);
+    for (int page = 0; page < 2; ++page)
+    {
+        DWORD received = 0;
+        if (!ReadFile(reply, frame.data(), frame_bytes, &received, nullptr) || received != frame_bytes)
+            return false;
+        for (size_t i = 0; i < frame.size(); i += 4)
+        {
+            const bool red = (i / 4 % 160 < 80) == (page == 0);
+            if (frame[i] != (red ? 255 : 0) || frame[i + 1] != 0 || frame[i + 2] != (red ? 0 : 255) ||
+                frame[i + 3] != 255)
+            {
+                std::printf("frame_mismatch page=%d pixel=%zu\n", page, i / 4);
+                return false;
+            }
+        }
+    }
+    std::printf("parent_frames_verified=2 bytes=%lu\n", 2 * frame_bytes);
+    return true;
+}
+
 static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, HANDLE rx, HANDLE tx)
 {
     wchar_t executable[MAX_PATH];
@@ -77,7 +109,10 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         return 4;
     }
     HANDLE reply, writer;
-    if (!CreatePipe(&reply, &writer, &inherit, 0))
+    // The parent waits for exit before reading. Reserve the entire fixed response up front.
+    const bool paint = std::wcscmp(endpoint, L"paint") == 0;
+    const DWORD expected = sizeof(DWORD) + (paint ? 2 * frame_bytes : 0);
+    if (!CreatePipe(&reply, &writer, &inherit, paint ? expected : 0))
     {
         CloseHandle(input);
         return 4;
@@ -118,7 +153,8 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
             WaitForSingleObject(child.hProcess, 5000);
         }
         DWORD available = 0, received = 0, response = 0;
-        if (!PeekNamedPipe(reply, nullptr, 0, nullptr, &available, nullptr) || available != sizeof(response) ||
+        if (!PeekNamedPipe(reply, nullptr, 0, nullptr, &available, nullptr) || available != expected ||
+            (paint && !read_frames(reply)) ||
             !ReadFile(reply, &response, sizeof(response), &received, nullptr) || received != sizeof(response) ||
             response != message + 1)
         {
