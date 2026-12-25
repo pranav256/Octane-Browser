@@ -1,4 +1,4 @@
-//! Link against matching servo, servo_constellation and servo_base without libtest.
+//! Link against matching servo, servo_constellation, servo_base and ipc_channel without libtest.
 //! This checks real worker transport in unsandboxed content, not renderer containment.
 mod windows_frame;
 mod windows_namespace_pipe;
@@ -13,13 +13,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
+use ipc_channel::ipc::{self, IpcSender};
 use servo::{
     RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
     WebViewDelegate,
 };
 use servo_base::generic_channel::{self, GenericSender};
 use servo_base::id::{PipelineNamespace, PipelineNamespaceRequest};
-use servo_constellation::EventLoop;
+use servo_constellation::{EventLoop, UnprivilegedContent};
 use url::Url;
 use windows_frame::{FRAME, OK, frame};
 use windows_namespace_pipe::{
@@ -107,7 +108,10 @@ struct Startup(Cell<bool>);
 impl WebViewDelegate for Startup {
     fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
         let mode = std::env::var(MODE).unwrap();
-        if mode == "early-exit-notify" {
+        if matches!(
+            mode.as_str(),
+            "early-exit-notify" | "payload-stall-notify" | "payload-drop-notify"
+        ) {
             assert_eq!(reason, BOOTSTRAP_FAILURE);
         } else {
             assert_eq!(reason, REJECTION);
@@ -164,7 +168,11 @@ fn main() {
                 "missing-notify",
                 "early-exit",
                 "early-exit-notify",
+                "payload-read",
+                "payload-drop-notify",
+                "payload-stall-notify",
             ] {
+                let start = Instant::now();
                 let output = Command::new(std::env::current_exe().unwrap())
                     .arg("--page")
                     .env(MODE, mode)
@@ -175,11 +183,24 @@ fn main() {
                 assert!(trace.contains("content process "));
                 assert!(!trace.contains("panicked at"));
                 assert!(!trace.contains("worker timeout"));
-                if mode.starts_with("missing") || mode.starts_with("early-exit") {
+                if mode.starts_with("missing")
+                    || mode.starts_with("early-exit")
+                    || mode.ends_with("-notify")
+                {
                     let notify = mode.ends_with("-notify");
                     assert_eq!(output.status.code(), Some(i32::from(!notify)));
                     assert_eq!(trace.contains("embedder notified"), notify);
-                    if mode.starts_with("early-exit") {
+                    if mode.starts_with("payload-") {
+                        assert!(trace.contains("bootstrap sender delivered"));
+                        assert!(!trace.contains("receiver watchdog"));
+                        let elapsed = start.elapsed();
+                        eprintln!("{mode} elapsed: {elapsed:?}");
+                        if mode == "payload-stall-notify" {
+                            assert!((30..40).contains(&elapsed.as_secs()));
+                        } else {
+                            assert!(elapsed < Duration::from_secs(15));
+                        }
+                    } else if mode.starts_with("early-exit") {
                         assert!(trace.contains("exiting before connect"));
                     } else {
                         assert!(trace.contains(REJECTION));
@@ -241,6 +262,23 @@ fn main() {
                 eprintln!("exiting before connect");
                 std::process::exit(36);
             }
+            if matches!(
+                mode.as_str(),
+                "payload-stall-notify" | "payload-drop-notify"
+            ) {
+                let (sender, receiver) = ipc::channel::<UnprivilegedContent>().unwrap();
+                IpcSender::connect(token.clone())
+                    .unwrap()
+                    .send(sender)
+                    .unwrap();
+                eprintln!("bootstrap sender delivered");
+                if mode == "payload-stall-notify" {
+                    std::thread::sleep(Duration::from_secs(45));
+                    panic!("receiver watchdog");
+                }
+                drop(receiver);
+                return;
+            }
             if uses_broker(&mode) {
                 let mut allocate = provider(
                     io::stdout()
@@ -292,7 +330,13 @@ fn run_page() {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
+    let mut preferences = servo::Preferences::default();
+    if mode.starts_with("payload-") {
+        // Force fragmented IPC rather than letting the entire message fit in the pipe.
+        preferences.dom_testbinding_preference_value_string_test = "x".repeat(256 * 1024);
+    }
     let servo = ServoBuilder::default()
+        .preferences(preferences)
         .opts(servo::Opts {
             multiprocess: true,
             brokered_script_namespaces: uses_broker(&mode) || mode.starts_with("missing"),
@@ -314,14 +358,16 @@ fn run_page() {
         .delegate(startup.clone())
         .url(url)
         .build();
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now()
+        + Duration::from_secs(if mode == "payload-stall-notify" {
+            40
+        } else {
+            15
+        });
     loop {
         servo.spin_event_loop();
         if startup.0.get() {
-            assert!(matches!(
-                mode.as_str(),
-                "missing-notify" | "early-exit-notify"
-            ));
+            assert!(mode.ends_with("-notify"));
             eprintln!("embedder notified");
             return;
         }
