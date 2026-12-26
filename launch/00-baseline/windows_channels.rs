@@ -18,7 +18,7 @@ use windows_frame::{FRAME, MAX, OK, frame};
 #[cfg(all(servo_relay, not(typed_channels)))]
 use windows_relay::{broker, exercise};
 #[cfg(typed_channels)]
-use windows_typed_channels::{broker, exercise};
+use windows_typed_channels::exercise;
 
 const UNKNOWN: u8 = 1;
 #[cfg(not(servo_relay))]
@@ -197,23 +197,19 @@ fn exercise(mut input: File, mut output: File) -> u8 {
     0
 }
 
-fn main() -> ExitCode {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if args.len() == 7 && (args[0] == "--child" || args[0] == "--sandbox-child") {
-        return ExitCode::from(child(&args));
-    }
-    assert_eq!(args[0], "--channels");
-    let marker = wide(args[1].as_os_str());
-    #[cfg(servo_relay)]
-    initialize();
-    for sandboxed in [false, true] {
+fn run(
+    marker: &[u16],
+    sandboxed: bool,
+    broker: impl FnOnce(File, File) -> Result<(), String> + Send,
+) -> Result<(), String> {
+    std::thread::scope(|scope| {
         let (mut rx, mut tx, mut parent_tx, mut parent_rx) = (0, 0, 0, 0);
         // SAFETY: C++ initializes four owned pipe handles or closes every partial handle on error.
         assert_eq!(
             unsafe { create_channel_pipes(&mut rx, &mut tx, &mut parent_tx, &mut parent_rx) },
             0
         );
-        let broker = std::thread::spawn(move || {
+        let broker = scope.spawn(move || {
             // SAFETY: these parent-side pipe handles are owned by the broker thread for its full loop.
             let input = unsafe { File::from_raw_handle(parent_rx as _) };
             // SAFETY: these parent-side pipe handles are owned by the broker thread for its full loop.
@@ -224,7 +220,24 @@ fn main() -> ExitCode {
         let result = unsafe { launch_channel_child(marker.as_ptr(), rx, tx, sandboxed) };
         println!("sandboxed={sandboxed} child_result={result}");
         assert_eq!(result, 0);
-        let broker_result = broker.join().unwrap();
+        broker.join().unwrap()
+    })
+}
+
+fn main() -> ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if args.len() == 7 && (args[0] == "--child" || args[0] == "--sandbox-child") {
+        return ExitCode::from(child(&args));
+    }
+    assert_eq!(args[0], "--channels");
+    let marker = wide(args[1].as_os_str());
+    #[cfg(servo_relay)]
+    initialize();
+    for sandboxed in [false, true] {
+        #[cfg(typed_channels)]
+        let broker_result = windows_typed_channels::reconnect(&marker, sandboxed);
+        #[cfg(not(typed_channels))]
+        let broker_result = run(&marker, sandboxed, broker);
         if sandboxed
             && cfg!(all(
                 servo_relay,

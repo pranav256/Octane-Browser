@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
 use std::time::{Duration, Instant};
 
-use servo_base::generic_channel::{self, GenericReceiver};
+use servo_base::generic_channel::{self, GenericReceiver, ReceiveError, TryReceiveError};
 use servo_base::id::{
     PipelineId, PipelineNamespace, PipelineNamespaceAllocator, PipelineNamespaceId,
     PipelineNamespaceRequest,
@@ -22,15 +22,65 @@ const STOP: u8 = 255;
 const FULL: u8 = 5;
 const WAIT: Duration = Duration::from_secs(1);
 
-pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
+pub fn reconnect(marker: &[u16], sandboxed: bool) -> Result<(), String> {
+    let mut allocator = PipelineNamespaceAllocator::default();
+    let mut next_id = 0;
+    let mut retired = [0; 2];
+    let mut connect = |retired: &mut [u32; 2]| {
+        super::run(marker, sandboxed, |input, output| {
+            broker(input, output, &mut allocator, &mut next_id, retired)
+        })
+    };
+    connect(&mut retired)?;
+    retired.sort_unstable();
+    assert_eq!(retired, [1, 2]);
+    println!("sandboxed={sandboxed} drained={retired:?} broker_joined=true");
+    connect(&mut retired)
+}
+
+fn broker(
+    mut input: File,
+    mut output: File,
+    allocator: &mut PipelineNamespaceAllocator,
+    next_id: &mut u32,
+    retired: &mut [u32; 2],
+) -> Result<(), String> {
     assert!(servo_config::opts::get().multiprocess);
-    let (requests, service) = generic_channel::channel::<PipelineNamespaceRequest>().unwrap();
-    let allocator = PipelineNamespaceAllocator::default();
+    // The fixture gives the replacement child the actual IDs to replay on its new pipes.
+    for id in *retired {
+        output
+            .write_all(&id.to_le_bytes())
+            .map_err(|e| e.to_string())?;
+    }
     let mut pending = HashMap::<u32, GenericReceiver<PipelineNamespaceId>>::new();
-    let mut next_id = 0u32;
     loop {
         let mut command = [0; FRAME];
-        input.read_exact(&mut command).map_err(|e| e.to_string())?;
+        let read = input.read(&mut command).map_err(|e| e.to_string())?;
+        if read == 0 {
+            if *retired != [0; 2] || pending.len() != 2 {
+                return Err(format!(
+                    "unexpected disconnect with {} replies",
+                    pending.len()
+                ));
+            }
+            for (slot, (id, receiver)) in retired.iter_mut().zip(pending) {
+                *slot = id;
+                let reply = receiver
+                    .try_recv_timeout(WAIT)
+                    .map_err(|_| "missing pending reply")?;
+                assert_eq!(reply, PipelineNamespaceId(id + 1));
+                match receiver.try_recv_timeout(WAIT) {
+                    Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => (),
+                    Err(TryReceiveError::ReceiveError(error)) => panic!("reply {id}: {error:?}"),
+                    Err(TryReceiveError::Empty) => panic!("reply {id} stayed open"),
+                    Ok(value) => panic!("reply {id} delivered twice: {value:?}"),
+                }
+            }
+            return Ok(());
+        }
+        input
+            .read_exact(&mut command[read..])
+            .map_err(|e| e.to_string())?;
         let id = u32::from_le_bytes(command[1..5].try_into().unwrap());
         let len = u32::from_le_bytes(command[5..9].try_into().unwrap()) as usize;
         let response = match command[0] {
@@ -38,18 +88,12 @@ pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
             _ if len != 0 => frame(BAD_ID, id, &[]),
             ALLOCATE if id == 0 && pending.len() == 2 => frame(FULL, 0, &[]),
             ALLOCATE if id == 0 => {
-                next_id = next_id.checked_add(1).ok_or("reply IDs exhausted")?;
+                *next_id = next_id.checked_add(1).ok_or("reply IDs exhausted")?;
                 let (reply, receiver) = generic_channel::channel().ok_or("missing reply pipe")?;
-                requests
-                    .send(PipelineNamespaceRequest(reply))
-                    .map_err(|e| e.to_string())?;
-                allocator.handle_request(
-                    service
-                        .try_recv_timeout(WAIT)
-                        .map_err(|_| "missing request")?,
-                );
-                pending.insert(next_id, receiver);
-                frame(OK, next_id, &[])
+                // Both endpoints live here. Reserializing the sender leaks a handle on Windows (ipc-channel #461).
+                allocator.handle_request(PipelineNamespaceRequest(reply));
+                pending.insert(*next_id, receiver);
+                frame(OK, *next_id, &[])
             }
             RECEIVE | RECEIVE_LATE | CANCEL => match pending.remove(&id) {
                 None => frame(UNKNOWN, id, &[]),
@@ -79,6 +123,11 @@ pub fn broker(mut input: File, mut output: File) -> Result<(), String> {
 
 pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     super::initialize();
+    let retired = [(); 2].map(|_| {
+        let mut bytes = [0; 4];
+        rx.read_exact(&mut bytes).unwrap();
+        u32::from_le_bytes(bytes)
+    });
     let mut exchange = |op, id, len| request(&mut tx, &mut rx, op, id, &[], len);
     let allocate = |response: [u8; FRAME]| {
         let id = u32::from_le_bytes(response[1..5].try_into().unwrap());
@@ -90,6 +139,20 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     let second = allocate(exchange(ALLOCATE, 0, 0));
     assert_ne!(first, second);
     assert_eq!(exchange(ALLOCATE, 0, 0), frame(FULL, 0, &[]));
+    if retired == [0; 2] {
+        println!("disconnecting_with=[{first}, {second}]");
+        return 0;
+    }
+    for id in retired {
+        for op in [RECEIVE, CANCEL] {
+            assert_eq!(
+                exchange(op, id, 0),
+                frame(UNKNOWN, id, &[]),
+                "stale ID {id} op {op}"
+            );
+        }
+    }
+    println!("rejected={retired:?} fresh=[{first}, {second}]");
     assert_eq!(
         exchange(RECEIVE, first, MAX + 1),
         frame(TOO_LARGE, first, &[])
@@ -100,7 +163,7 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
         frame(UNKNOWN, u32::MAX, &[])
     );
     assert_eq!(exchange(STOP, 0, 0), frame(BAD_ID, 0, &[]));
-    for (id, value) in [(second, 3u32), (first, 2)] {
+    for (id, value) in [(second, 5u32), (first, 4)] {
         assert_eq!(
             exchange(RECEIVE, id, 0),
             frame(OK, id, &value.to_le_bytes())
@@ -152,7 +215,7 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     .unwrap();
     assert_eq!(
         (pipeline.namespace_id, pipeline.index.0.get()),
-        (PipelineNamespaceId(5), 1)
+        (PipelineNamespaceId(7), 1)
     );
     println!("stale_install_unset=true worker_pipeline={pipeline:?}");
     let failed_install = || {
@@ -173,14 +236,14 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     assert_eq!(failed_install(), ErrorKind::NotConnected);
     let mut response = [0; FRAME];
     observe.read_exact(&mut response).unwrap();
-    assert_eq!(response, frame(OK, late, &6u32.to_le_bytes()));
+    assert_eq!(response, frame(OK, late, &8u32.to_le_bytes()));
     assert_eq!(
         request(&mut release, &mut observe, STOP, 0, &[], 0),
         frame(OK, 0, &[])
     );
     assert_eq!(observe.read(&mut [0]).unwrap(), 0);
     println!(
-        "timeout_us={} late_namespace=6 reused=false",
+        "timeout_us={} late_namespace=8 reused=false",
         elapsed.as_micros()
     );
     0
