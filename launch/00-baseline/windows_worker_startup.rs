@@ -159,6 +159,45 @@ connect('first');
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.as_slice() {
+        [flag] if flag == "--silent-parent" => {
+            let (server, token) =
+                ipc::IpcOneShotServer::<IpcSender<UnprivilegedContent>>::new().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(server.accept().unwrap().1).unwrap());
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .arg("--await-content")
+                .arg(token)
+                .spawn()
+                .unwrap();
+            let Ok(_sender) = rx.recv_timeout(Duration::from_secs(5)) else {
+                let _ = child.kill();
+                child.wait().unwrap();
+                panic!("child did not deliver its bootstrap sender");
+            };
+            eprintln!("parent accepted sender and withheld content");
+            let start = Instant::now();
+            while child.try_wait().unwrap().is_none() {
+                if start.elapsed() >= Duration::from_secs(40) {
+                    child.kill().unwrap();
+                    child.wait().unwrap();
+                    panic!("child still waiting for content after 40 seconds");
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(child.wait().unwrap().success());
+        }
+        [flag, token] if flag == "--await-content" => {
+            let start = Instant::now();
+            let result = servo::try_run_content_process(token.clone(), Default::default());
+            eprintln!("content receive after {:?}: {result:?}", start.elapsed());
+            let Err(servo::ContentProcessError::ReceiveContent(ipc_channel::IpcError::Io(e))) =
+                result
+            else {
+                panic!("expected a receive error");
+            };
+            assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+            assert!((30..40).contains(&start.elapsed().as_secs()));
+        }
         [] => {
             for mode in [
                 "constellation",
