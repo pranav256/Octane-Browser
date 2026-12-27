@@ -136,6 +136,7 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     // The parent requires check_child's pipe reply, even if Servo exits early with code 0.
     #[cfg(servo_engine)]
     match args[5].to_str().unwrap() {
+        "bootstrap" => (),
         "engine" => native_accessibility::verify_stale_link(false),
         "form" => native_accessibility::verify_text_entry(false),
         "paint" | "paint-no-read" | "paint-no-ack" | "paint-stale-ack" => {
@@ -174,6 +175,20 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     let (normal, local) = unsafe { (test_pipe(false), test_pipe(true)) };
     if local != 0 || (!sandboxed && normal != 0) {
         return 2;
+    }
+    #[cfg(servo_engine)]
+    if args[5] == "bootstrap" {
+        use servo::ContentProcessError::{Connect, CreateChannel, SendChannel};
+        let run = |token: &str| servo::try_run_content_process(token.into(), Default::default());
+        assert!(
+            matches!(run("invalid"), Err(Connect(e)) if e.kind() == std::io::ErrorKind::InvalidInput)
+        );
+        // No parent is listening. Only the ordinary child should reach the send.
+        return match run("00000000-0000-0000-0000-000000000000") {
+            Err(CreateChannel(e)) if e.raw_os_error() == Some(0x80070005_u32 as i32) => 36,
+            Err(SendChannel(_)) => 32,
+            other => panic!("unexpected bootstrap result: {other:?}"),
+        };
     }
     #[cfg(content_channel)]
     {
@@ -216,6 +231,7 @@ fn main() -> ExitCode {
     }
     #[cfg(servo_engine)]
     let cases: &[_] = match args.as_slice() {
+        [_, flag] if flag == "--bootstrap" => &[("bootstrap", false), ("bootstrap", true)],
         [_] => &[
             ("engine", false),
             ("engine", true),
@@ -240,7 +256,7 @@ fn main() -> ExitCode {
             ("paint-stale-ack", false),
             ("paint-stale-ack", true),
         ],
-        _ => panic!("expected a private marker path and optional --paint or --paint-ack"),
+        _ => panic!("expected a marker path and optional --bootstrap, --paint or --paint-ack"),
     };
     #[cfg(not(servo_engine))]
     let cases = {
@@ -267,6 +283,7 @@ fn main() -> ExitCode {
         let code = unsafe { launch_child(marker.as_ptr(), endpoint.as_ptr(), sandboxed) };
         #[cfg(servo_engine)]
         if let Some(expected) = match name {
+            "bootstrap" => Some(if sandboxed { 36 } else { 32 }),
             "paint-disconnect" => Some(253),
             "paint-stall" => Some(252),
             "paint-no-read" => Some(41),
