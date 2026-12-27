@@ -18,9 +18,9 @@ use servo::{
     RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
     WebViewDelegate,
 };
-use servo_base::generic_channel::{self, GenericSender};
+use servo_base::generic_channel::{self, ReceiveError, TryReceiveError};
 use servo_base::id::{PipelineNamespace, PipelineNamespaceRequest};
-use servo_constellation::{EventLoop, UnprivilegedContent};
+use servo_constellation::{BrokerRequests, EventLoop, UnprivilegedContent};
 use url::Url;
 use windows_frame::{FRAME, OK, frame};
 use windows_namespace_pipe::{
@@ -48,9 +48,7 @@ fn uses_broker(mode: &str) -> bool {
     matches!(mode, "broker" | "shared-broker") || expects_worker_error(mode)
 }
 
-fn open_broker(
-    requests: GenericSender<PipelineNamespaceRequest>,
-) -> io::Result<(io::PipeReader, io::PipeWriter)> {
+fn open_broker(requests: BrokerRequests) -> io::Result<(io::PipeReader, io::PipeWriter)> {
     let (mut input, tx) = io::pipe()?;
     let (rx, mut output) = io::pipe()?;
     let mode = std::env::var(MODE).unwrap();
@@ -97,6 +95,13 @@ fn open_broker(
             output
                 .write_all(&frame(OK, REPLY_PORT, &id.0.to_le_bytes()))
                 .unwrap();
+        }
+        drop(reply);
+        match ids.try_recv_timeout(Duration::from_secs(1)) {
+            Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => (),
+            Err(TryReceiveError::Empty) => panic!("namespace reply sender stayed open"),
+            Err(TryReceiveError::ReceiveError(error)) => panic!("reply channel: {error:?}"),
+            Ok(_) => panic!("unexpected namespace after broker shutdown"),
         }
     })?);
     Ok((rx, tx))
