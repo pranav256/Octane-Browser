@@ -1,15 +1,24 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { setTimeout as delay } from 'node:timers/promises';
 
 const file = new URL('tracker-index.json', import.meta.url);
 const pending = new URL('tracker-index.json.tmp', import.meta.url);
 const index = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
 const kinds = ['issues', 'pullRequests'];
 
-function save() {
+async function save() {
   writeFileSync(pending, JSON.stringify(index) + '\n');
-  renameSync(pending, file);
+  // A Windows reader can briefly prevent atomic replacement of the index.
+  for (let wait = 20; ; wait *= 2) {
+    try {
+      return renameSync(pending, file);
+    } catch (error) {
+      if (process.platform !== 'win32' || error.code !== 'EPERM' || wait > 320) throw error;
+      await delay(wait);
+    }
+  }
 }
 
 function page(repo, scans) {
@@ -64,20 +73,24 @@ for (const repo of ['pranav256/Octane-Browser', 'pranav256/servo-agent-browser',
       }
       entry.updated = new Date().toISOString();
       delete entry.error;
-      save();
+      await save();
     }
     for (const k of kinds) {
       scans[k].indexed = Object.values(items).filter(item => item.kind === k).length;
     }
     entry.complete = kinds.every(k => scans[k].indexed === scans[k].total);
-    if (entry.complete) entry.watermark = entry.started;
-    else entry.error = 'Pagination exhausted but counts disagree; reconcile before using as complete.';
-    save();
+    if (entry.complete) {
+      entry.watermark = entry.started;
+      delete entry.error;
+    } else entry.error = 'Pagination exhausted but counts disagree; reconcile before using as complete.';
+    await save();
     console.log(repo, entry.updated, kinds.map(k => `${k}: ${scans[k].indexed}/${scans[k].total}`).join(', '));
     if (!entry.complete) process.exitCode = 1;
   } catch (error) {
+    if (error.syscall === 'rename') throw error;
+    entry.complete = false;
     entry.error = `Interrupted at ${new Date().toISOString()}: ${error.code ?? error.name}; resume at saved cursors`;
-    save();
+    await save();
     throw error;
   }
 }
