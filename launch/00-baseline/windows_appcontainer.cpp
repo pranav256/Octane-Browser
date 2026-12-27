@@ -11,6 +11,10 @@
 
 constexpr DWORD completion_challenge = 0x4f43544e;
 
+#ifdef PROCESS_WAIT_PROBE
+extern "C" DWORD select_process_exit(HANDLE process, DWORD timeout_ms);
+#endif
+
 extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, uintptr_t reply)
 {
     DWORD message = 0, bytes = 0;
@@ -248,7 +252,11 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         const DWORD remaining = now < deadline ? static_cast<DWORD>(deadline - now) : 0;
         DWORD wait = WAIT_FAILED;
         if (resumed && wait_for_exit)
+#ifdef PROCESS_WAIT_PROBE
+            wait = remaining ? select_process_exit(child.hProcess, remaining) : WAIT_TIMEOUT;
+#else
             wait = remaining ? WaitForSingleObject(child.hProcess, remaining) : WAIT_TIMEOUT;
+#endif
         if (wait == WAIT_OBJECT_0)
         {
             if (!GetExitCodeProcess(child.hProcess, &code))

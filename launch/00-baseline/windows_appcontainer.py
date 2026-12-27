@@ -3,6 +3,8 @@
 Use the same Rust toolchain as the fork build. Exit 1 means the IPC round trip
 failed, even if the separate inherited pipe and containment checks passed.
 Use --channels instead of an rlib to test the standalone broker ID protocol.
+Use --process-wait <fork debug/deps> [crossbeam_channel.rlib] [windows_sys.rlib]
+to select child exits with a windows_sys build that includes Win32_System_Threading.
 Use --preferences with the four --engine libraries followed by servo_config and
 postcard rlibs, then native directories, to verify mapped options, preferences and icon bytes.
 Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib]
@@ -39,7 +41,8 @@ def run(*args: str | Path, timeout: int = 60) -> str:
 def main() -> int:
     source = Path(__file__).resolve()
     engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
-    channels = sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
+    process_wait = sys.argv[1] == "--process-wait"
+    channels = process_wait or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
     preferences = sys.argv[1] == "--preferences"
     if engine:
         probe = source.with_name("windows_preferences.rs") if preferences else source.with_suffix(".rs")
@@ -60,14 +63,15 @@ def main() -> int:
         dependencies = []
         if sys.argv[1] != "--channels":
             deps = Path(sys.argv[2]).resolve(strict=True)
-            dependencies = ["--cfg", "servo_relay", "-L", f"dependency={deps}"]
+            dependencies = ["--cfg", "process_wait" if process_wait else "servo_relay", "-L", f"dependency={deps}"]
             if sys.argv[1] == "--typed-channels":
                 dependencies.extend(["--cfg", "typed_channels"])
             if sys.argv[1] in ("--provider", "--silent"):
                 dependencies.extend(["--cfg", "namespace_provider"])
             if sys.argv[1] == "--silent":
                 dependencies.extend(["--cfg", "silent_broker"])
-            for index, name in enumerate(("servo_config", "servo_base"), start=3):
+            libraries = ("crossbeam_channel", "windows_sys") if process_wait else ("servo_config", "servo_base")
+            for index, name in enumerate(libraries, start=3):
                 matches = list(deps.glob(f"lib{name}-*.rlib"))
                 if len(sys.argv) > index:
                     lib = Path(sys.argv[index]).resolve(strict=True)
@@ -104,6 +108,7 @@ def main() -> int:
         marker = root / "broker-marker.txt"
         marker.write_text("private fixture", encoding="utf-8")
         run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
+            *(["/DPROCESS_WAIT_PROBE"] if process_wait else []),
             "/c", source.with_suffix(".cpp"), f"/Fo{obj}")
         run("rustc", "--edition=2024", "-Dwarnings", probe, *dependencies,
             "-C", "linker=lld-link.exe", "-C", f"link-arg={obj}",

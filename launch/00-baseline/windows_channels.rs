@@ -3,6 +3,8 @@ mod windows_frame;
 #[cfg(any(namespace_provider, typed_channels))]
 #[cfg_attr(typed_channels, allow(dead_code))] // The typed installer shares only the frame deadline.
 mod windows_namespace_pipe;
+#[cfg(process_wait)]
+mod windows_process_wait;
 #[cfg(all(servo_relay, not(typed_channels)))]
 mod windows_relay;
 #[cfg(typed_channels)]
@@ -231,6 +233,8 @@ fn main() -> ExitCode {
     }
     assert_eq!(args[0], "--channels");
     let marker = wide(args[1].as_os_str());
+    #[cfg(process_wait)]
+    windows_process_wait::check_timeout();
     #[cfg(servo_relay)]
     initialize();
     for sandboxed in [false, true] {
