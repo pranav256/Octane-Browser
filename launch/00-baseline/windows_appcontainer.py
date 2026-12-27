@@ -4,7 +4,7 @@ Use the same Rust toolchain as the fork build. Exit 1 means the IPC round trip
 failed, even if the separate inherited pipe and containment checks passed.
 Use --channels instead of an rlib to test the standalone broker ID protocol.
 Use --preferences with the four --engine libraries followed by servo_config and
-postcard rlibs, then native directories, to boot from a read-only preferences map.
+postcard rlibs, then native directories, to verify mapped options, preferences and icon bytes.
 Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib]
 for the local-channel relay or multiprocess broker provider, respectively.
 Use --silent with the same libraries to hold a worker reply past its deadline.

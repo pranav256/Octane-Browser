@@ -274,8 +274,11 @@ pub(crate) fn verify_text_entry(multiprocess: bool) {
 
 #[cfg(not(test))]
 pub(crate) fn verify_stale_link(multiprocess: bool) {
-    verify_stale_link_with_preferences(
-        multiprocess,
+    verify_stale_link_with_config(
+        servo::Opts {
+            multiprocess,
+            ..Default::default()
+        },
         Preferences {
             accessibility_enabled: true,
             ..Preferences::default()
@@ -283,15 +286,12 @@ pub(crate) fn verify_stale_link(multiprocess: bool) {
     );
 }
 
-pub(crate) fn verify_stale_link_with_preferences(multiprocess: bool, preferences: Preferences) {
+pub(crate) fn verify_stale_link_with_config(opts: servo::Opts, preferences: Preferences) {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
     let servo = ServoBuilder::default()
-        .opts(servo::Opts {
-            multiprocess,
-            ..servo::Opts::default()
-        })
+        .opts(opts)
         .preferences(preferences)
         .build();
     let updates = Rc::new(Updates::default());

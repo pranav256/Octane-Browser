@@ -1,8 +1,9 @@
-//! One immutable startup field, not the handles or channels in UnprivilegedContent.
+//! Check the value fields of NewScriptEventLoopProcessInfo without transferring live endpoints.
 use std::os::windows::ffi::OsStrExt;
 use std::process::ExitCode;
 
-use servo_config::prefs::Preferences;
+use servo::resources::{Resource, ResourceBytes, read_bytes};
+use servo_config::{opts::Opts, prefs::Preferences};
 
 #[allow(dead_code)] // Reuse the native navigation fixture without its standalone entry point.
 mod native_accessibility;
@@ -27,9 +28,14 @@ fn main() -> ExitCode {
         let mut data = vec![0; size as usize];
         // SAFETY: the launcher consumes the inherited reader and fills exactly this buffer.
         assert!(unsafe { read_preferences(number(5), data.as_mut_ptr(), size) });
-        let valid = match postcard::take_from_bytes::<Preferences>(&data) {
-            Ok((prefs, [])) => {
-                native_accessibility::verify_stale_link_with_preferences(false, prefs);
+        let valid = match postcard::take_from_bytes::<(Opts, Preferences, ResourceBytes)>(&data) {
+            Ok(((opts, prefs, icon), []))
+                if icon.as_ref() == read_bytes(Resource::BrokenImageIcon).as_ref() =>
+            {
+                native_accessibility::verify_stale_link_with_config(opts, prefs);
+                let options = servo_config::opts::get();
+                assert_eq!(options.random_pipeline_closure_seed, Some(42));
+                assert!(!options.brokered_script_namespaces);
                 let installed = servo_config::prefs::get();
                 assert_eq!(installed.embedder_name, "Octane fixture");
                 assert_eq!(
@@ -60,6 +66,12 @@ fn main() -> ExitCode {
 
     assert_eq!(args.len(), 1);
     let marker = wide(0);
+    let opts = Opts {
+        // The broker flag stays in the parent. The seed is inert without a closure probability.
+        brokered_script_namespaces: true,
+        random_pipeline_closure_seed: Some(42),
+        ..Opts::default()
+    };
     let prefs = Preferences {
         accessibility_enabled: true,
         embedder_name: "Octane fixture".into(),
@@ -67,15 +79,30 @@ fn main() -> ExitCode {
         ..Preferences::default()
     };
     let mut data = vec![0; LIMIT as usize];
-    let size = postcard::to_slice(&prefs, &mut data).unwrap().len() as u32;
-    assert!(size > TEXT_BYTES as u32 && size < LIMIT);
-    for sandboxed in [false, true] {
-        for (length, expected) in [(size, 0), (size - 1, 73), (size + 1, 73)] {
-            // SAFETY: even the trailing-byte case fits inside data and launch is synchronous.
-            let result =
-                unsafe { launch_preferences(marker.as_ptr(), data.as_ptr(), length, sandboxed) };
+    let icon = read_bytes(Resource::BrokenImageIcon);
+    assert!(!icon.as_ref().is_empty());
+    let size = postcard::to_slice(&(opts, prefs, icon), &mut data)
+        .unwrap()
+        .len();
+    assert!(size > TEXT_BYTES && size < data.len());
+    let check = |bytes: &[u8], expected| {
+        for sandboxed in [false, true] {
+            // SAFETY: launch copies the bounded slice before returning.
+            let result = unsafe {
+                launch_preferences(
+                    marker.as_ptr(),
+                    bytes.as_ptr(),
+                    bytes.len() as u32,
+                    sandboxed,
+                )
+            };
             assert_eq!(result, expected);
         }
-    }
+    };
+    check(&data[..size], 0);
+    check(&data[..size - 1], 73);
+    check(&data[..size + 1], 73);
+    data[size - 1] ^= 1;
+    check(&data[..size], 73);
     ExitCode::SUCCESS
 }
