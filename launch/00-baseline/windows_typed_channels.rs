@@ -11,6 +11,8 @@ use servo_base::id::{
 };
 
 use super::windows_namespace_pipe::{DEADLINE, wait_for_frame};
+#[cfg(startup_values)]
+use super::windows_startup as startup;
 use super::{BAD_ID, FRAME, MAX, OK, TOO_LARGE, UNKNOWN, frame, request};
 
 const ALLOCATE: u8 = 1;
@@ -46,6 +48,8 @@ fn broker(
     retired: &mut [u32; 2],
 ) -> Result<(), String> {
     assert!(servo_config::opts::get().multiprocess);
+    #[cfg(startup_values)]
+    let identity = startup::start(&output, allocator)?;
     // The fixture gives the replacement child the actual IDs to replay on its new pipes.
     for id in *retired {
         output
@@ -68,7 +72,11 @@ fn broker(
                 let reply = receiver
                     .try_recv_timeout(WAIT)
                     .map_err(|_| "missing pending reply")?;
-                assert_eq!(reply, PipelineNamespaceId(id + 1));
+                // In startup mode the script takes a namespace before its worker requests.
+                assert_eq!(
+                    reply,
+                    PipelineNamespaceId(id + 1 + u32::from(cfg!(startup_values)))
+                );
                 match receiver.try_recv_timeout(WAIT) {
                     Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => (),
                     Err(TryReceiveError::ReceiveError(error)) => panic!("reply {id}: {error:?}"),
@@ -111,9 +119,12 @@ fn broker(
                 }
             },
             STOP if id == 0 && pending.is_empty() => {
-                return output
+                output
                     .write_all(&frame(OK, 0, &[]))
-                    .map_err(|e| e.to_string());
+                    .map_err(|e| e.to_string())?;
+                #[cfg(startup_values)]
+                startup::signal_exit(identity, input, output);
+                return Ok(());
             }
             _ => frame(BAD_ID, id, &[]),
         };
@@ -122,6 +133,12 @@ fn broker(
 }
 
 pub fn exercise(mut tx: File, mut rx: File) -> u8 {
+    #[cfg(startup_values)]
+    let (source, identity) = match startup::receive(&rx) {
+        Ok(values) => values,
+        Err(reason) => return reason as u8,
+    };
+    #[cfg(not(startup_values))]
     super::initialize();
     let retired = [(); 2].map(|_| {
         let mut bytes = [0; 4];
@@ -163,7 +180,9 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
         frame(UNKNOWN, u32::MAX, &[])
     );
     assert_eq!(exchange(STOP, 0, 0), frame(BAD_ID, 0, &[]));
-    for (id, value) in [(second, 5u32), (first, 4)] {
+    // Two script namespaces have been issued across the two launches.
+    let offset = if cfg!(startup_values) { 2u32 } else { 0 };
+    for (id, value) in [(second, 5 + offset), (first, 4 + offset)] {
         assert_eq!(
             exchange(RECEIVE, id, 0),
             frame(OK, id, &value.to_le_bytes())
@@ -202,6 +221,11 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
         Ok(PipelineNamespaceId(u32::from_le_bytes(bytes)))
     })
     .unwrap();
+    #[cfg(startup_values)]
+    {
+        source.configure().unwrap();
+        startup::install(identity);
+    }
     let pipeline = std::thread::spawn(|| {
         assert_eq!(
             PipelineNamespace::try_auto_install().unwrap_err().kind(),
@@ -215,7 +239,7 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     .unwrap();
     assert_eq!(
         (pipeline.namespace_id, pipeline.index.0.get()),
-        (PipelineNamespaceId(7), 1)
+        (PipelineNamespaceId(7 + offset), 1)
     );
     println!("stale_install_unset=true worker_pipeline={pipeline:?}");
     let failed_install = || {
@@ -236,15 +260,18 @@ pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     assert_eq!(failed_install(), ErrorKind::NotConnected);
     let mut response = [0; FRAME];
     observe.read_exact(&mut response).unwrap();
-    assert_eq!(response, frame(OK, late, &8u32.to_le_bytes()));
+    assert_eq!(response, frame(OK, late, &(8 + offset).to_le_bytes()));
     assert_eq!(
         request(&mut release, &mut observe, STOP, 0, &[], 0),
         frame(OK, 0, &[])
     );
+    #[cfg(startup_values)]
+    startup::acknowledge_exit(identity, pipeline, &mut release, &mut observe);
     assert_eq!(observe.read(&mut [0]).unwrap(), 0);
     println!(
-        "timeout_us={} late_namespace=8 reused=false",
-        elapsed.as_micros()
+        "timeout_us={} late_namespace={} reused=false",
+        elapsed.as_micros(),
+        8 + offset
     );
     0
 }

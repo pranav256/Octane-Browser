@@ -7,6 +7,8 @@ mod windows_namespace_pipe;
 mod windows_process_wait;
 #[cfg(all(servo_relay, not(typed_channels)))]
 mod windows_relay;
+#[cfg(startup_values)]
+mod windows_startup;
 #[cfg(typed_channels)]
 mod windows_typed_channels;
 use std::ffi::OsStr;
@@ -225,6 +227,15 @@ fn run(
     sandboxed: bool,
     broker: impl FnOnce(File, File) -> Result<(), String> + Send,
 ) -> Result<(), String> {
+    run_expect(marker, sandboxed, 0, broker)
+}
+
+fn run_expect(
+    marker: &[u16],
+    sandboxed: bool,
+    expected: i32,
+    broker: impl FnOnce(File, File) -> Result<(), String> + Send,
+) -> Result<(), String> {
     std::thread::scope(|scope| {
         let (mut rx, mut tx, mut parent_tx, mut parent_rx) = (0, 0, 0, 0);
         // SAFETY: C++ initializes four owned pipe handles or closes every partial handle on error.
@@ -242,12 +253,14 @@ fn run(
         // SAFETY: the path is NUL-terminated; C++ owns the inherited handles until the bounded child wait ends.
         let result = unsafe { launch_channel_child(marker.as_ptr(), rx, tx, sandboxed) };
         println!("sandboxed={sandboxed} child_result={result}");
-        assert_eq!(result, 0);
+        assert_eq!(result, expected);
         broker.join().unwrap()?;
         #[cfg(endpoint_transfer)]
-        println!(
-            "sandboxed={sandboxed} endpoint_transfer=ok inherited_control=2 transferred_pipes=2 non_inheritable=true section_read_only=true"
-        );
+        if expected == 0 {
+            println!(
+                "sandboxed={sandboxed} endpoint_transfer=ok inherited_control=2 transferred_pipes=2 non_inheritable=true section_read_only=true"
+            );
+        }
         Ok(())
     })
 }
@@ -274,6 +287,8 @@ fn main() -> ExitCode {
             );
             println!("sandboxed={sandboxed} duplicate_endpoint_rejected=true");
         }
+        #[cfg(startup_values)]
+        windows_startup::reject_invalid(&marker, sandboxed);
         #[cfg(typed_channels)]
         let broker_result = windows_typed_channels::reconnect(&marker, sandboxed);
         #[cfg(not(typed_channels))]

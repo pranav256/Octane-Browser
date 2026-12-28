@@ -13,6 +13,9 @@ Use --silent with the same libraries to hold a worker reply past its deadline.
 Use --typed-channels with those libraries to route independent namespace replies by ID.
 Use --endpoints with the --typed-channels libraries for post-launch pipe and
 read-only mapping transfer from the parent into a measured child.
+Use --startup with the --endpoints libraries followed by optional postcard,
+embedder_traits, background_hang_monitor_api and servo_background_hang_monitor
+rlibs for typed script startup and parent-owned monitor shutdown.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
@@ -44,7 +47,8 @@ def main() -> int:
     source = Path(__file__).resolve()
     engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
     process_wait = sys.argv[1] == "--process-wait"
-    transfer = sys.argv[1] == "--endpoints"
+    startup = sys.argv[1] == "--startup"
+    transfer = startup or sys.argv[1] == "--endpoints"
     channels = process_wait or transfer or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
     preferences = sys.argv[1] == "--preferences"
     if engine:
@@ -76,6 +80,9 @@ def main() -> int:
             if sys.argv[1] == "--silent":
                 dependencies.extend(["--cfg", "silent_broker"])
             libraries = ("crossbeam_channel", "windows_sys") if process_wait else ("servo_config", "servo_base")
+            if startup:
+                dependencies.extend(["--cfg", "startup_values"])
+                libraries += ("postcard", "embedder_traits", "background_hang_monitor_api", "servo_background_hang_monitor")
             for index, name in enumerate(libraries, start=3):
                 matches = list(deps.glob(f"lib{name}-*.rlib"))
                 if len(sys.argv) > index:

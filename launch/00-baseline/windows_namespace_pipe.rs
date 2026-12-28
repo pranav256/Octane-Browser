@@ -15,6 +15,14 @@ pub const REQUEST_PORT: u32 = 1;
 pub const REPLY_PORT: u32 = 2;
 
 pub fn wait_for_frame(pipe: &impl AsRawHandle, deadline: Instant) -> io::Result<()> {
+    wait_for_bytes(pipe, FRAME, deadline).map(|_| ())
+}
+
+pub fn wait_for_bytes(
+    pipe: &impl AsRawHandle,
+    minimum: usize,
+    deadline: Instant,
+) -> io::Result<usize> {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
@@ -47,8 +55,8 @@ pub fn wait_for_frame(pipe: &impl AsRawHandle, deadline: Instant) -> io::Result<
         if Instant::now() >= deadline {
             return Err(ErrorKind::TimedOut.into());
         }
-        if available as usize >= FRAME {
-            return Ok(());
+        if available as usize >= minimum {
+            return Ok(available as usize);
         }
         std::thread::sleep(Duration::from_millis(1));
     }
