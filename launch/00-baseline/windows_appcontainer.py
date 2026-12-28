@@ -16,6 +16,8 @@ read-only mapping transfer from the parent into a measured child.
 Use --startup with the --endpoints libraries followed by optional postcard,
 embedder_traits, background_hang_monitor_api and servo_background_hang_monitor
 rlibs for typed script startup and parent-owned monitor shutdown.
+Use --startup-failure with all six --startup libraries followed by servo_constellation,
+servo_constellation_traits and native library directories to test failure reporting.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
@@ -47,7 +49,8 @@ def main() -> int:
     source = Path(__file__).resolve()
     engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
     process_wait = sys.argv[1] == "--process-wait"
-    startup = sys.argv[1] == "--startup"
+    failure = sys.argv[1] == "--startup-failure"
+    startup = failure or sys.argv[1] == "--startup"
     transfer = startup or sys.argv[1] == "--endpoints"
     channels = process_wait or transfer or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
     preferences = sys.argv[1] == "--preferences"
@@ -83,6 +86,9 @@ def main() -> int:
             if startup:
                 dependencies.extend(["--cfg", "startup_values"])
                 libraries += ("postcard", "embedder_traits", "background_hang_monitor_api", "servo_background_hang_monitor")
+            if failure:
+                dependencies.extend(["--cfg", "startup_failure", "-C", "link-arg=/DEBUG:NONE"])
+                libraries += ("servo_constellation", "servo_constellation_traits")
             for index, name in enumerate(libraries, start=3):
                 matches = list(deps.glob(f"lib{name}-*.rlib"))
                 if len(sys.argv) > index:
@@ -95,6 +101,9 @@ def main() -> int:
                     raise ValueError(f"Expected a {name} rlib from {deps}")
                 print(lib.name, hashlib.sha256(lib.read_bytes()).hexdigest(), flush=True)
                 dependencies.extend(["--extern", f"{name}={lib}"])
+            if failure:
+                for folder in sys.argv[3 + len(libraries):]:
+                    dependencies.extend(["-L", f"native={Path(folder).resolve(strict=True)}"])
     else:
         probe = source.with_suffix(".rs")
         content = sys.argv[1] == "--content-channel"
@@ -125,7 +134,7 @@ def main() -> int:
             "/c", source.with_suffix(".cpp"), f"/Fo{obj}")
         run("rustc", "--edition=2024", "-Dwarnings", probe, *dependencies,
             "-C", "linker=lld-link.exe", "-C", f"link-arg={obj}",
-            "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180 if engine else 60)
+            "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180 if engine or failure else 60)
         print("binary_sha256=" + hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
         # Grant read/execute only on disposable runtime copies, never the build or marker.
         if engine:

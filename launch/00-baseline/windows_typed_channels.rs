@@ -134,7 +134,11 @@ fn broker(
 
 pub fn exercise(mut tx: File, mut rx: File) -> u8 {
     #[cfg(startup_values)]
-    let (source, identity) = match startup::receive(&rx) {
+    let (source, identity) = match startup::receive(
+        &rx,
+        #[cfg(startup_failure)]
+        &tx,
+    ) {
         Ok(values) => values,
         Err(reason) => return reason as u8,
     };

@@ -289,6 +289,8 @@ fn main() -> ExitCode {
         }
         #[cfg(startup_values)]
         windows_startup::reject_invalid(&marker, sandboxed);
+        #[cfg(startup_failure)]
+        windows_startup::check_missing_broker(&marker, sandboxed);
         #[cfg(typed_channels)]
         let broker_result = windows_typed_channels::reconnect(&marker, sandboxed);
         #[cfg(not(typed_channels))]

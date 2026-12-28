@@ -32,6 +32,8 @@ pub enum Rejection {
     WrongValues,
     Timeout,
     Disconnected,
+    #[cfg(startup_failure)]
+    MissingBroker,
 }
 
 type Identity = (ScriptEventLoopId, PipelineNamespaceId);
@@ -46,6 +48,8 @@ type Values = (
 pub fn start(pipe: &File, allocator: &PipelineNamespaceAllocator) -> Result<Identity, String> {
     let identity = (ScriptEventLoopId::new(), allocator.next_namespace_id());
     send(pipe, &payload(identity))?;
+    #[cfg(startup_failure)]
+    (&*pipe).write_all(&[0]).map_err(|e| e.to_string())?;
     Ok(identity)
 }
 
@@ -79,7 +83,10 @@ fn send(mut pipe: &File, bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-pub fn receive(mut pipe: &File) -> Result<(ScriptNamespaceSource, Identity), Rejection> {
+pub fn receive(
+    mut pipe: &File,
+    #[cfg(startup_failure)] mut reply: &File,
+) -> Result<(ScriptNamespaceSource, Identity), Rejection> {
     // A slow prefix and its body share one deadline. Read only queued bytes so
     // a stalled writer cannot strand the child inside a blocking read.
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -129,6 +136,26 @@ pub fn receive(mut pipe: &File) -> Result<(ScriptNamespaceSource, Identity), Rej
     assert!(opts::get().multiprocess && !opts::get().brokered_script_namespaces);
     assert_eq!(prefs::get().embedder_name, MESSAGE);
     println!("startup_values=ok bytes={size} icon_verified=true startup_namespace=disconnected");
+    #[cfg(startup_failure)]
+    {
+        let mut mode = [0];
+        read(&mut mode)?;
+        match mode[0] {
+            0 => (),
+            1 => {
+                assert!(ScriptEventLoopId::installed().is_none());
+                assert_eq!(
+                    source.configure().unwrap_err().kind(),
+                    ErrorKind::NotConnected
+                );
+                reply
+                    .write_all(&identity_frame(MISSING_BROKER, identity))
+                    .map_err(|_| Rejection::Disconnected)?;
+                return Err(Rejection::MissingBroker);
+            }
+            _ => return Err(Rejection::WrongValues),
+        }
+    }
     Ok((source, identity))
 }
 
@@ -246,4 +273,63 @@ pub fn acknowledge_exit(identity: Identity, worker: PipelineId, tx: &mut File, r
     rx.read_exact(&mut message).unwrap();
     assert_eq!(message, identity_frame(EXIT, identity));
     tx.write_all(&identity_frame(OK, identity)).unwrap();
+}
+
+#[cfg(startup_failure)]
+const MISSING_BROKER: u8 = 7;
+
+#[cfg(startup_failure)]
+pub fn check_missing_broker(marker: &[u16], sandboxed: bool) {
+    use servo_base::generic_channel::{ReceiveError, TryReceiveError};
+    use servo_constellation::FromScriptLogger;
+    use servo_constellation_traits::{LogEntry, ScriptToConstellationMessage};
+
+    let allocator = PipelineNamespaceAllocator::default();
+    let current = (ScriptEventLoopId::new(), allocator.next_namespace_id());
+    let (sender, receiver) = generic_channel::channel().unwrap();
+    super::run_expect(
+        marker,
+        sandboxed,
+        Rejection::MissingBroker as i32,
+        move |mut input, mut output| {
+            send(&output, &payload(current))?;
+            output.write_all(&[1]).map_err(|e| e.to_string())?;
+            wait_for_frame(&input, Instant::now() + WAIT).map_err(|e| e.to_string())?;
+            let mut report = [0; FRAME];
+            input.read_exact(&mut report).map_err(|e| e.to_string())?;
+            // Use only the process-bound parent identity and fixed diagnostic. The child
+            // cannot select the target script or supply log text.
+            if report != identity_frame(MISSING_BROKER, current) {
+                return Err("unexpected startup failure identity".into());
+            }
+            FromScriptLogger::report_startup_failure(
+                &sender,
+                current.0,
+                "script namespace broker not configured: NotConnected".into(),
+            );
+            Ok(())
+        },
+    )
+    .unwrap();
+    let Ok((
+        _,
+        _,
+        ScriptToConstellationMessage::LogEntry(Some(id), _, LogEntry::Panic(reason, trace)),
+    )) = receiver.try_recv_timeout(WAIT)
+    else {
+        panic!("missing event-loop startup panic")
+    };
+    assert_eq!(id, current.0);
+    assert_eq!(
+        reason,
+        "script namespace broker not configured: NotConnected"
+    );
+    assert!(trace.is_empty());
+    assert!(matches!(
+        receiver.try_recv_timeout(WAIT),
+        Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected))
+    ));
+    println!(
+        "sandboxed={sandboxed} startup_failure=NotConnected script={id} constellation_received=1 sender_closed=true"
+    );
 }
