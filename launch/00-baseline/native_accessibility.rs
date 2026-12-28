@@ -19,17 +19,38 @@ impl WebViewDelegate for Updates {
     }
 }
 
+// Servo initializes process-global options once, even when libtest runs serially.
+#[cfg(test)]
+pub(crate) fn in_fresh_process(run: impl FnOnce()) {
+    const CHILD: &str = "OCTANE_NATIVE_ACCESSIBILITY_CHILD";
+    let thread = std::thread::current();
+    let name = thread.name().unwrap();
+    if std::env::var(CHILD).as_deref() == Ok(name) {
+        return run();
+    }
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .env(CHILD, name)
+        .args(["--exact", name])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn locate_named_link_and_verify_navigation_without_script() {
-    verify_link("<a href='data:text/html,Confirmed'>Continue</a>", false);
+    in_fresh_process(|| verify_link("<a href='data:text/html,Confirmed'>Continue</a>", false));
 }
 
 const ARIA_LINK: &str = "<a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>";
 
 #[test]
-#[ignore = "Servo 0.9.0 exposes Next instead of Continue; recheck on fork integration (#50512)"]
 fn aria_label_overrides_link_text() {
-    verify_link(ARIA_LINK, false);
+    in_fresh_process(|| verify_link(ARIA_LINK, false));
 }
 
 // Build without libtest against the fork so Servo can relaunch this executable as a renderer.
@@ -272,7 +293,11 @@ pub(crate) fn verify_text_entry(multiprocess: bool) {
     );
 }
 
-#[cfg(not(test))]
+#[test]
+fn replaced_link_rejects_stale_action() {
+    in_fresh_process(|| verify_stale_link(false));
+}
+
 pub(crate) fn verify_stale_link(multiprocess: bool) {
     verify_stale_link_with_config(
         servo::Opts {

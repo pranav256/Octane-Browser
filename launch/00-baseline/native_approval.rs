@@ -59,23 +59,10 @@ fn decide(
 
 #[test]
 fn approve_one_native_click_and_verify_destination() {
-    // Servo initializes process-global options once. Don't share the baseline test's engine.
-    const CHILD: &str = "OCTANE_NATIVE_APPROVAL_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let name = std::thread::current().name().unwrap().to_owned();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env(CHILD, "1")
-            .args(["--exact", &name])
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success() && stdout.contains("1 passed"),
-            "{stdout}{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        return;
-    }
+    super::baseline::in_fresh_process(verify_approval);
+}
+
+fn verify_approval() {
     super::baseline::verify_link_with(
         "<a href='data:text/html,Confirmed'>Continue</a>",
         false,
