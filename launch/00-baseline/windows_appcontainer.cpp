@@ -20,7 +20,9 @@ extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, ui
     DWORD message = 0, bytes = 0;
     HANDLE input = reinterpret_cast<HANDLE>(pipe);
     BOOL read = ReadFile(input, &message, sizeof(message), &bytes, nullptr);
+#ifndef ENDPOINT_TRANSFER_PROBE
     CloseHandle(input);
+#endif
     if (!read || bytes != sizeof(message) || message != completion_challenge)
         return 1;
     HANDLE output = reinterpret_cast<HANDLE>(reply);
@@ -185,6 +187,83 @@ static FrameResult read_frames(HANDLE reply, HANDLE feedback, HANDLE child, cons
     return FrameResult::Complete;
 }
 
+#ifdef ENDPOINT_TRANSFER_PROBE
+// The child gets only the two control handles at CreateProcess time. The parent
+// uses its own process handle and its own pipe ends, never a PID or handle from a request.
+struct EndpointOffer
+{
+    uintptr_t receive;
+    uintptr_t send;
+    uintptr_t section;
+};
+
+extern "C" bool read_preferences(uintptr_t handle, uint8_t *data, DWORD size);
+
+static bool offer_endpoints(HANDLE child, HANDLE reply, HANDLE control, HANDLE rx, HANDLE tx, ULONGLONG deadline,
+                            bool malformed)
+{
+    // Leave the completion response queued for the launcher's independent check.
+    DWORD ready = 0, bytes = 0;
+    for (;;)
+    {
+        if (GetTickCount64() >= deadline || !PeekNamedPipe(reply, &ready, sizeof(ready), &bytes, nullptr, nullptr))
+            return false;
+        if (bytes == sizeof(ready))
+            break;
+        if (WaitForSingleObject(child, 1) != WAIT_TIMEOUT)
+            return false;
+    }
+    if (ready != completion_challenge + 1)
+        return false;
+
+    // A partial offer is never published. The launcher reaps this child on failure,
+    // which releases any target handles already created in its private handle table.
+    HANDLE self = GetCurrentProcess();
+    HANDLE reader = nullptr, writer = nullptr, section = nullptr;
+    if (!DuplicateHandle(self, rx, child, &reader, 0, FALSE, DUPLICATE_SAME_ACCESS) ||
+        !DuplicateHandle(self, tx, child, &writer, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return false;
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(ready), nullptr);
+    if (!mapping)
+        return false;
+    void *view = MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(ready));
+    if (view)
+        std::memcpy(view, &ready, sizeof(ready));
+    const bool mapped = view && UnmapViewOfFile(view) &&
+                        DuplicateHandle(self, mapping, child, &section, FILE_MAP_READ, FALSE, 0);
+    CloseHandle(mapping);
+    if (!mapped)
+        return false;
+    const EndpointOffer offer{reinterpret_cast<uintptr_t>(reader), reinterpret_cast<uintptr_t>(malformed ? reader : writer),
+                              reinterpret_cast<uintptr_t>(section)};
+    return WriteFile(control, &offer, sizeof(offer), &bytes, nullptr) && bytes == sizeof(offer);
+}
+
+extern "C" bool receive_endpoints(uintptr_t pipe, uintptr_t *rx, uintptr_t *tx)
+{
+    HANDLE control = reinterpret_cast<HANDLE>(pipe);
+    EndpointOffer offer{};
+    DWORD bytes = 0;
+    const bool received = ReadFile(control, &offer, sizeof(offer), &bytes, nullptr) && bytes == sizeof(offer);
+    CloseHandle(control);
+    if (!received || offer.receive == offer.send || offer.section == offer.receive || offer.section == offer.send)
+        return false;
+    for (uintptr_t value : {offer.receive, offer.send, offer.section})
+    {
+        DWORD flags = 0;
+        if (!GetHandleInformation(reinterpret_cast<HANDLE>(value), &flags) || (flags & HANDLE_FLAG_INHERIT))
+            return false;
+    }
+    DWORD ready = 0;
+    if (!read_preferences(offer.section, reinterpret_cast<uint8_t *>(&ready), sizeof(ready)) ||
+        ready != completion_challenge + 1)
+        return false;
+    *rx = offer.receive;
+    *tx = offer.send;
+    return true;
+}
+#endif
+
 static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, HANDLE rx, HANDLE tx)
 {
     wchar_t executable[MAX_PATH];
@@ -212,8 +291,13 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         CloseHandle(output);
         return 4;
     }
+#ifdef ENDPOINT_TRANSFER_PROBE
+    HANDLE allowed[] = {input, writer};
+    const size_t allowed_bytes = sizeof(allowed);
+#else
     HANDLE allowed[] = {input, writer, rx, tx};
     const size_t allowed_bytes = (2 + (rx != nullptr) + (tx != nullptr)) * sizeof(HANDLE);
+#endif
     const std::wstring command = L"\"" + std::wstring(executable) +
                                  (sandboxed ? L"\" --sandbox-child " : L"\" --child ") +
                                  std::to_wstring(GetCurrentProcessId()) + L" \"" + path + L"\" " +
@@ -242,7 +326,15 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
             CloseHandle(token);
         const auto start = GetTickCount64();
         const auto deadline = start + 5000;
-        const bool resumed = measured && (is_container != 0) == sandboxed && ResumeThread(child.hThread) != DWORD(-1);
+        bool resumed = measured && (is_container != 0) == sandboxed && ResumeThread(child.hThread) != DWORD(-1);
+#ifdef ENDPOINT_TRANSFER_PROBE
+        const bool malformed = std::wcscmp(endpoint, L"brokered malformed") == 0;
+        if (resumed && !offer_endpoints(child.hProcess, reply, output, rx, tx, deadline, malformed))
+        {
+            std::printf("endpoint_offer_failed=%lu\n", GetLastError());
+            resumed = false;
+        }
+#endif
         DWORD total = 0;
         const auto frames = resumed && paint ? read_frames(reply, output, child.hProcess, endpoint, deadline, total)
                                              : FrameResult::Complete;
@@ -412,6 +504,9 @@ extern "C" bool read_preferences(uintptr_t handle, uint8_t *data, DWORD size)
 extern "C" int create_channel_pipes(HANDLE *child_rx, HANDLE *child_tx, HANDLE *parent_tx, HANDLE *parent_rx)
 {
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+#ifdef ENDPOINT_TRANSFER_PROBE
+    inherit.bInheritHandle = FALSE;
+#endif
     if (!CreatePipe(child_rx, parent_tx, &inherit, 0))
         return 1;
     if (!CreatePipe(parent_rx, child_tx, &inherit, 0))
@@ -432,10 +527,29 @@ extern "C" int create_channel_pipes(HANDLE *child_rx, HANDLE *child_tx, HANDLE *
     return 0;
 }
 
+#ifdef ENDPOINT_TRANSFER_PROBE
+extern "C" int reject_duplicate_endpoint(const wchar_t *path, bool sandboxed)
+{
+    HANDLE rx, tx, parent_tx, parent_rx;
+    if (create_channel_pipes(&rx, &tx, &parent_tx, &parent_rx) != 0)
+        return 255;
+    const int result = launch(path, L"brokered malformed", sandboxed, rx, tx);
+    CloseHandle(rx);
+    CloseHandle(tx);
+    CloseHandle(parent_tx);
+    CloseHandle(parent_rx);
+    return result;
+}
+#endif
+
 extern "C" int launch_channel_child(const wchar_t *path, HANDLE rx, HANDLE tx, bool sandboxed)
 {
+#ifdef ENDPOINT_TRANSFER_PROBE
+    const std::wstring endpoints = L"brokered brokered";
+#else
     const auto endpoints = std::to_wstring(reinterpret_cast<uintptr_t>(rx)) + L" " +
                            std::to_wstring(reinterpret_cast<uintptr_t>(tx));
+#endif
     const int result = launch(path, endpoints.c_str(), sandboxed, rx, tx);
     CloseHandle(rx);
     CloseHandle(tx);

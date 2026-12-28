@@ -11,6 +11,8 @@ Use --relay or --provider <fork debug/deps> [servo_config.rlib] [servo_base.rlib
 for the local-channel relay or multiprocess broker provider, respectively.
 Use --silent with the same libraries to hold a worker reply past its deadline.
 Use --typed-channels with those libraries to route independent namespace replies by ID.
+Use --endpoints with the --typed-channels libraries for post-launch pipe and
+read-only mapping transfer from the parent into a measured child.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
@@ -42,7 +44,8 @@ def main() -> int:
     source = Path(__file__).resolve()
     engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
     process_wait = sys.argv[1] == "--process-wait"
-    channels = process_wait or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
+    transfer = sys.argv[1] == "--endpoints"
+    channels = process_wait or transfer or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
     preferences = sys.argv[1] == "--preferences"
     if engine:
         probe = source.with_name("windows_preferences.rs") if preferences else source.with_suffix(".rs")
@@ -64,7 +67,9 @@ def main() -> int:
         if sys.argv[1] != "--channels":
             deps = Path(sys.argv[2]).resolve(strict=True)
             dependencies = ["--cfg", "process_wait" if process_wait else "servo_relay", "-L", f"dependency={deps}"]
-            if sys.argv[1] == "--typed-channels":
+            if transfer:
+                dependencies.extend(["--cfg", "endpoint_transfer"])
+            if transfer or sys.argv[1] == "--typed-channels":
                 dependencies.extend(["--cfg", "typed_channels"])
             if sys.argv[1] in ("--provider", "--silent"):
                 dependencies.extend(["--cfg", "namespace_provider"])
@@ -109,6 +114,7 @@ def main() -> int:
         marker.write_text("private fixture", encoding="utf-8")
         run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
             *(["/DPROCESS_WAIT_PROBE"] if process_wait else []),
+            *(["/DENDPOINT_TRANSFER_PROBE"] if transfer else []),
             "/c", source.with_suffix(".cpp"), f"/Fo{obj}")
         run("rustc", "--edition=2024", "-Dwarnings", probe, *dependencies,
             "-C", "linker=lld-link.exe", "-C", f"link-arg={obj}",

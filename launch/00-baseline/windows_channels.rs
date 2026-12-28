@@ -36,6 +36,10 @@ unsafe extern "C" {
         parent_rx: *mut isize,
     ) -> i32;
     fn launch_channel_child(path: *const u16, rx: isize, tx: isize, sandboxed: bool) -> i32;
+    #[cfg(endpoint_transfer)]
+    fn receive_endpoints(pipe: usize, rx: *mut usize, tx: *mut usize) -> bool;
+    #[cfg(endpoint_transfer)]
+    fn reject_duplicate_endpoint(path: *const u16, sandboxed: bool) -> i32;
     fn check_child(parent: u32, path: *const u16, pipe: usize, reply: usize) -> i32;
     fn test_pipe(local: bool) -> u32;
 }
@@ -124,7 +128,7 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     let marker = wide(&args[2]);
     let pipe = args[3].to_str().unwrap().parse().unwrap();
     let reply = args[4].to_str().unwrap().parse().unwrap();
-    // SAFETY: only the two additional IPC-pipe handles are consumed below; this helper consumes its own pipe pair.
+    // In transfer mode check_child leaves the control reader for receive_endpoints.
     let sandboxed = args[0] == "--sandbox-child";
     let expected_permissions = if sandboxed { 20 } else { 10 };
     let permissions = unsafe { check_child(parent, marker.as_ptr(), pipe, reply) };
@@ -137,12 +141,29 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     if local != 0 || (!sandboxed && normal != 0) {
         return 12;
     }
-    // SAFETY: only the two explicitly inherited pipe handles are adopted, each once.
-    let input =
-        unsafe { File::from_raw_handle(args[6].to_str().unwrap().parse::<usize>().unwrap() as _) };
-    // SAFETY: only the two explicitly inherited pipe handles are adopted, each once.
-    let output =
-        unsafe { File::from_raw_handle(args[5].to_str().unwrap().parse::<usize>().unwrap() as _) };
+    #[cfg(endpoint_transfer)]
+    let (rx, tx) = {
+        assert!(args[5] == "brokered" && (args[6] == "brokered" || args[6] == "malformed"));
+        let (mut rx, mut tx) = (0, 0);
+        // SAFETY: the control reader is consumed once. Only the parent writes
+        // this pipe, and the outputs are initialized on success.
+        if !unsafe { receive_endpoints(pipe, &mut rx, &mut tx) } {
+            return 13;
+        }
+        (rx, tx)
+    };
+    #[cfg(not(endpoint_transfer))]
+    let (rx, tx) = (
+        args[5].to_str().unwrap().parse::<usize>().unwrap(),
+        args[6].to_str().unwrap().parse::<usize>().unwrap(),
+    );
+    // SAFETY: the two distinct, owned pipe ends are each adopted once.
+    let (input, output) = unsafe {
+        (
+            File::from_raw_handle(tx as _),
+            File::from_raw_handle(rx as _),
+        )
+    };
     exercise(input, output)
 }
 
@@ -222,7 +243,12 @@ fn run(
         let result = unsafe { launch_channel_child(marker.as_ptr(), rx, tx, sandboxed) };
         println!("sandboxed={sandboxed} child_result={result}");
         assert_eq!(result, 0);
-        broker.join().unwrap()
+        broker.join().unwrap()?;
+        #[cfg(endpoint_transfer)]
+        println!(
+            "sandboxed={sandboxed} endpoint_transfer=ok inherited_control=2 transferred_pipes=2 non_inheritable=true section_read_only=true"
+        );
+        Ok(())
     })
 }
 
@@ -238,6 +264,16 @@ fn main() -> ExitCode {
     #[cfg(servo_relay)]
     initialize();
     for sandboxed in [false, true] {
+        #[cfg(endpoint_transfer)]
+        {
+            // SAFETY: the launcher borrows this NUL-terminated path for its bounded child run.
+            let code = unsafe { reject_duplicate_endpoint(marker.as_ptr(), sandboxed) };
+            assert_eq!(
+                code, 13,
+                "duplicate pipe ends must be rejected before adoption"
+            );
+            println!("sandboxed={sandboxed} duplicate_endpoint_rejected=true");
+        }
         #[cfg(typed_channels)]
         let broker_result = windows_typed_channels::reconnect(&marker, sandboxed);
         #[cfg(not(typed_channels))]
