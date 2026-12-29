@@ -52,6 +52,8 @@ pub fn run(args: &[String]) -> bool {
                 | "--namespace-sandbox"
                 | "--execute-control"
                 | "--execute-sandbox"
+                | "--execute-provider-control"
+                | "--execute-provider-sandbox"
                 | "--namespace-provider-control"
                 | "--namespace-provider-sandbox"
                 | "--namespace-provider-missing-sandbox"
@@ -62,7 +64,9 @@ pub fn run(args: &[String]) -> bool {
     {
         let sandboxed = mode.ends_with("-sandbox");
         let execute = mode.starts_with("--execute-");
-        let provider = mode.strip_prefix("--namespace-provider-");
+        let provider = mode
+            .strip_prefix("--namespace-provider-")
+            .or_else(|| mode.strip_prefix("--execute-provider-"));
         let namespace = mode.starts_with("--namespace-") && provider.is_none();
         let token_mode = if sandboxed { "sandbox" } else { "control" };
         let fault =
@@ -72,7 +76,9 @@ pub fn run(args: &[String]) -> bool {
                     "control" | "sandbox" => "ok",
                     other => other,
                 });
-        let mode = if let Some(fault) = fault {
+        let mode = if execute && provider.is_some() {
+            format!("payload-graph-execute-provider-{token_mode}")
+        } else if let Some(fault) = fault {
             format!("payload-graph-provider-{fault}-{token_mode}-notify")
         } else if execute {
             format!("payload-graph-execute-{token_mode}")
@@ -108,9 +114,6 @@ pub fn run(args: &[String]) -> bool {
             )));
         }
         if let Some(fault) = fault {
-            assert!(stderr.contains(&format!(
-                "startup_graph_namespace_provider={fault} sandboxed={sandboxed} verified=true"
-            )));
             assert_eq!(stdout.matches("namespace_endpoint_owner=").count(), 2);
             assert!(stdout.contains("namespace_admission_refusals=5 verified=1"));
             let ids = |prefix: &str| {
@@ -120,15 +123,27 @@ pub fn run(args: &[String]) -> bool {
                     .map(str::to_owned)
                     .collect::<Vec<_>>()
             };
-            let installed = ids("startup_graph_namespace_installed=");
             let issued = ids("startup_graph_namespace_issued=");
-            if fault == "ok" {
-                assert_eq!(installed.len(), 1);
-                assert_eq!(installed, issued);
+            if execute {
+                assert_eq!(issued.len(), 2);
+                assert_eq!(ids("startup_graph_namespace_received="), issued);
             } else {
-                assert!(installed.is_empty());
-                assert!(issued.is_empty());
-                assert!(stderr.contains("namespace_provider_retired=true"));
+                assert!(stderr.contains(&format!(
+                    "startup_graph_namespace_provider={fault} sandboxed={sandboxed} verified=true"
+                )));
+                let installed = ids("startup_graph_namespace_installed=");
+                if fault == "ok" {
+                    assert!(stderr.contains(&format!(
+                        "startup_graph_resource_export={}",
+                        if sandboxed { "denied" } else { "replied" }
+                    )));
+                    assert_eq!(installed.len(), 1);
+                    assert_eq!(installed, issued);
+                } else {
+                    assert!(installed.is_empty());
+                    assert!(issued.is_empty());
+                    assert!(stderr.contains("namespace_provider_retired=true"));
+                }
             }
         }
         assert!(stderr.contains(&format!(
@@ -172,6 +187,7 @@ pub fn run(args: &[String]) -> bool {
             | "brokered-namespace"
             | "brokered-execute"
             | "brokered-provider-ok"
+            | "brokered-provider-execute"
             | "brokered-provider-missing"
             | "brokered-provider-disconnect"
             | "brokered-provider-silent"
@@ -203,22 +219,28 @@ pub fn run(args: &[String]) -> bool {
     assert_eq!(preference.len(), 256 * 1024);
     assert!(preference.bytes().all(|value| value == b'x'));
     complete.send(()).unwrap();
-    if args[5] == "brokered-execute" {
+    if provider.is_some() && provider != Some("execute") {
+        servo::opts::initialize_options(content.opts());
+    }
+    if let Some(fault) = provider {
+        check_namespace_provider(args, info, fault, sandboxed);
+    }
+    if args[5] == "brokered-execute" || provider == Some("execute") {
         eprintln!("startup_graph_execution=starting sandboxed={sandboxed}");
         let (server, token) =
             ipc_channel::ipc::IpcOneShotServer::<ipc_channel::ipc::IpcSender<Content>>::new()
                 .unwrap();
         let delivered = std::thread::spawn(move || {
+            eprintln!("startup_graph_local_bootstrap=accepting");
             let (_, sender) = server.accept().unwrap();
+            eprintln!("startup_graph_local_bootstrap=accepted");
             sender.send(content).unwrap();
+            eprintln!("startup_graph_local_bootstrap=delivered");
         });
         servo::try_run_content_process(token, Default::default()).unwrap();
         delivered.join().unwrap();
         eprintln!("startup_graph_execution=completed");
     } else {
-        if let Some(fault) = provider {
-            check_namespace_provider(args, info, fault, sandboxed);
-        }
         if args[5] == "brokered-namespace" {
             use servo_base::generic_channel::{self, SendError};
             use servo_base::id::{PipelineNamespaceRequest, ScriptNamespaceSource};
@@ -314,11 +336,45 @@ fn check_namespace_provider(
             std::io::ErrorKind::NotConnected
         );
     } else {
-        PipelineNamespace::set_installer_broker(super::provider(output, input)).unwrap();
+        let mut request = super::provider(output, input);
+        PipelineNamespace::set_installer_broker(move || {
+            let id = request()?;
+            eprintln!("startup_graph_namespace_received={}", id.0);
+            Ok(id)
+        })
+        .unwrap();
         info.initial_script_state
             .namespace_source
             .configure()
             .unwrap();
+    }
+    if fault == "execute" {
+        return;
+    }
+    if fault == "ok" {
+        let (reply, receiver) = servo_base::generic_channel::channel().unwrap();
+        let result = info
+            .initial_script_state
+            .resource_threads
+            .core_thread
+            .send(net_traits::CoreResourceMsg::ListCookies(reply));
+        if sandboxed {
+            let error = result.expect_err("Unbrokered resource callback export succeeded");
+            assert!(
+                matches!(&error, servo_base::generic_channel::SendError::SerializationError(detail)
+                if detail.contains("os error -2147024891")),
+                "Unexpected resource export rejection {error:?}"
+            );
+            eprintln!("startup_graph_resource_export=denied error={error:?}");
+        } else {
+            result.unwrap();
+            assert!(
+                receiver
+                    .try_recv_timeout(std::time::Duration::from_secs(1))
+                    .is_ok()
+            );
+            eprintln!("startup_graph_resource_export=replied");
+        }
     }
     let fault = fault.to_owned();
     std::thread::spawn(move || {
@@ -363,7 +419,11 @@ pub fn forward(token: String, mode: &str) {
     let mut content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
     let provider = mode
         .strip_prefix("payload-graph-provider-")
-        .map(|value| value.split('-').next().unwrap());
+        .map(|value| value.split('-').next().unwrap())
+        .or_else(|| {
+            mode.strip_prefix("payload-graph-execute-provider-")
+                .map(|_| "ok")
+        });
     let namespace = provider.map(|fault| {
         use super::{
             ALLOCATE, FRAME, OK, RECEIVE, REPLY_PORT, REQUEST_PORT, frame, wait_for_frame,
@@ -384,43 +444,51 @@ pub fn forward(token: String, mode: &str) {
         let (mut input, tx) = std::io::pipe().unwrap();
         let (rx, mut output) = std::io::pipe().unwrap();
         let fault = fault.to_owned();
+        // The fixed execution page starts two workers sequentially.
+        let allocations = if mode.starts_with("payload-graph-execute-provider-") {
+            2
+        } else {
+            1
+        };
         let thread = std::thread::spawn(move || {
             if fault == "missing" {
                 return;
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
-            let mut command = [0; FRAME];
-            wait_for_frame(&input, deadline).unwrap();
-            input.read_exact(&mut command).unwrap();
-            assert_eq!(command, frame(ALLOCATE, REQUEST_PORT, &[]));
-            match fault.as_str() {
-                "disconnect" => return,
-                "silent" => {
-                    std::thread::sleep(Duration::from_millis(500));
-                    return;
+            for _ in 0..allocations {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let mut command = [0; FRAME];
+                wait_for_frame(&input, deadline).unwrap();
+                input.read_exact(&mut command).unwrap();
+                assert_eq!(command, frame(ALLOCATE, REQUEST_PORT, &[]));
+                match fault.as_str() {
+                    "disconnect" => return,
+                    "silent" => {
+                        std::thread::sleep(Duration::from_millis(500));
+                        return;
+                    }
+                    "malformed" => {
+                        output.write_all(&frame(OK, REQUEST_PORT, &[1])).unwrap();
+                        return;
+                    }
+                    "ok" => (),
+                    _ => unreachable!(),
                 }
-                "malformed" => {
-                    output.write_all(&frame(OK, REQUEST_PORT, &[1])).unwrap();
-                    return;
-                }
-                "ok" => (),
-                _ => unreachable!(),
+                let (reply, ids) = servo_base::generic_channel::channel().unwrap();
+                requests
+                    .send(servo_base::id::PipelineNamespaceRequest(reply))
+                    .unwrap();
+                output.write_all(&frame(OK, REQUEST_PORT, &[])).unwrap();
+                wait_for_frame(&input, deadline).unwrap();
+                input.read_exact(&mut command).unwrap();
+                assert_eq!(command, frame(RECEIVE, REPLY_PORT, &[]));
+                let id = ids
+                    .try_recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("No namespace reply from the browser"));
+                output
+                    .write_all(&frame(OK, REPLY_PORT, &id.0.to_le_bytes()))
+                    .unwrap();
+                eprintln!("startup_graph_namespace_issued={}", id.0);
             }
-            let (reply, ids) = servo_base::generic_channel::channel().unwrap();
-            requests
-                .send(servo_base::id::PipelineNamespaceRequest(reply))
-                .unwrap();
-            output.write_all(&frame(OK, REQUEST_PORT, &[])).unwrap();
-            wait_for_frame(&input, deadline).unwrap();
-            input.read_exact(&mut command).unwrap();
-            assert_eq!(command, frame(RECEIVE, REPLY_PORT, &[]));
-            let id = ids
-                .try_recv_timeout(Duration::from_secs(1))
-                .unwrap_or_else(|_| panic!("No namespace reply from the browser"));
-            output
-                .write_all(&frame(OK, REPLY_PORT, &id.0.to_le_bytes()))
-                .unwrap();
-            eprintln!("startup_graph_namespace_issued={}", id.0);
         });
         (rx, tx, thread)
     });
@@ -441,7 +509,9 @@ pub fn forward(token: String, mode: &str) {
         done.send(()).unwrap();
     });
     let name = wide(&name);
-    let mode = wide(&if let Some(fault) = provider {
+    let mode = wide(&if mode.starts_with("payload-graph-execute-provider-") {
+        "brokered-provider-execute".into()
+    } else if let Some(fault) = provider {
         format!("brokered-provider-{fault}")
     } else if mode.starts_with("payload-graph-execute-") {
         "brokered-execute".into()
