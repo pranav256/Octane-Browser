@@ -18,6 +18,8 @@ embedder_traits, background_hang_monitor_api and servo_background_hang_monitor
 rlibs for typed script startup and parent-owned monitor shutdown.
 Use --startup-failure with all six --startup libraries followed by servo_constellation,
 servo_constellation_traits and native library directories to test failure reporting.
+Use --script-control with the same libraries plus script_traits before native
+directories for live preference updates and script exit over the transferred pipes.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
@@ -49,7 +51,8 @@ def main() -> int:
     source = Path(__file__).resolve()
     engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
     process_wait = sys.argv[1] == "--process-wait"
-    failure = sys.argv[1] == "--startup-failure"
+    control = sys.argv[1] == "--script-control"
+    failure = control or sys.argv[1] == "--startup-failure"
     startup = failure or sys.argv[1] == "--startup"
     transfer = startup or sys.argv[1] == "--endpoints"
     channels = process_wait or transfer or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
@@ -89,6 +92,9 @@ def main() -> int:
             if failure:
                 dependencies.extend(["--cfg", "startup_failure", "-C", "link-arg=/DEBUG:NONE"])
                 libraries += ("servo_constellation", "servo_constellation_traits")
+            if control:
+                dependencies.extend(["--cfg", "script_control"])
+                libraries += ("script_traits",)
             for index, name in enumerate(libraries, start=3):
                 matches = list(deps.glob(f"lib{name}-*.rlib"))
                 if len(sys.argv) > index:

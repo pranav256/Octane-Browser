@@ -18,6 +18,10 @@ use servo_base::id::{
 };
 use servo_config::{opts, prefs};
 
+#[cfg(script_control)]
+#[path = "windows_script_control.rs"]
+mod control;
+
 const LIMIT: usize = 512 * 1024;
 const ICON: &[u8] = include_bytes!("../../servo/components/default-resources/resources/rippy.png");
 const MESSAGE: &str = "Octane startup fixture";
@@ -236,6 +240,9 @@ fn identity_frame(op: u8, (id, namespace): Identity) -> [u8; FRAME] {
 
 // The monitor and both IPC endpoints are parent-owned. Exercise Exit only; no sampling.
 pub fn signal_exit(identity: Identity, mut input: File, mut output: File) {
+    #[cfg(script_control)]
+    control::parent(identity, &mut input, &mut output);
+
     struct Signal(std::sync::mpsc::Sender<()>);
     impl BackgroundHangMonitorExitSignal for Signal {
         fn signal_to_exit(&self) {
@@ -268,6 +275,8 @@ pub fn signal_exit(identity: Identity, mut input: File, mut output: File) {
 pub fn acknowledge_exit(identity: Identity, worker: PipelineId, tx: &mut File, rx: &mut File) {
     assert_ne!(worker.namespace_id, identity.1);
     assert_eq!(ScriptEventLoopId::installed(), Some(identity.0));
+    #[cfg(script_control)]
+    control::child(identity, tx, rx);
     wait_for_frame(rx, Instant::now() + WAIT).unwrap();
     let mut message = [0; FRAME];
     rx.read_exact(&mut message).unwrap();
