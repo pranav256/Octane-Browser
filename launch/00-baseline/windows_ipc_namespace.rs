@@ -144,7 +144,7 @@ fn inherited_child(args: &[OsString]) -> u8 {
     ));
     println!("inherited_endpoint_rejections=6 case={mode}");
     #[cfg(brokered_bootstrap)]
-    if mode == "brokered-sender" {
+    if mode.starts_with("brokered-") {
         let input = args[3].to_str().unwrap().parse().unwrap();
         let output = args[4].to_str().unwrap().parse().unwrap();
         // SAFETY: the launcher retained these two control handles for this child.
@@ -162,7 +162,8 @@ fn inherited_child(args: &[OsString]) -> u8 {
     let message = (
         vec![71; bytes],
         mode.ends_with("-sender").then_some(reply),
-        (mode == "inherited-memory").then(|| IpcSharedMemory::from_bytes(b"parent mapping")),
+        mode.ends_with("-memory")
+            .then(|| IpcSharedMemory::from_bytes(b"parent mapping")),
     );
     match bootstrap.send(message) {
         Ok(()) => (),
@@ -179,7 +180,7 @@ fn inherited_child(args: &[OsString]) -> u8 {
         );
     }
     #[cfg(brokered_bootstrap)]
-    if mode == "brokered-sender" {
+    if mode.starts_with("brokered-") {
         // SAFETY: the measured control exchange owns the retained handles until finish.
         assert!(unsafe { finish_ipc_export(args[0] == "--sandbox-child") });
     }
@@ -190,7 +191,7 @@ fn inherited_child(args: &[OsString]) -> u8 {
 #[cfg(inherited_bootstrap)]
 fn inherited_parent(marker: &[u16], brokered: bool) {
     let cases: &[&str] = if brokered {
-        &["brokered-sender"]
+        &["brokered-sender", "brokered-memory"]
     } else {
         &[
             "inherited-data",
@@ -215,7 +216,9 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
                     };
                     let verified = data == vec![71; bytes]
                         && memory.as_deref()
-                            == (mode == "inherited-memory").then_some(b"parent mapping".as_slice())
+                            == mode
+                                .ends_with("-memory")
+                                .then_some(b"parent mapping".as_slice())
                         && reply.is_some() == mode.ends_with("-sender")
                         && reply.is_none_or(|sender| sender.send(42).is_ok());
                     let _ = notify.send(verified);

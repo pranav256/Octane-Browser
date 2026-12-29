@@ -5,6 +5,7 @@
 #include <cstdio>
 
 constexpr DWORD completed = 0x4f43544f;
+constexpr SIZE_T mapping_bytes = sizeof("parent mapping") - 1;
 struct Offer
 {
     uintptr_t sequence;
@@ -73,20 +74,36 @@ static Response exchange(const Offer &offer)
 extern "C" bool check_ipc_export_refusals()
 {
     HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (!event)
+    HANDLE readonly = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READONLY, 0, 4096, nullptr);
+    if (!event || !readonly)
+    {
+        if (event)
+            CloseHandle(event);
+        if (readonly)
+            CloseHandle(readonly);
         return false;
+    }
     const auto rejected = [&](const Offer &offer, DWORD expected) {
         const auto result = exchange(offer);
-        return !result.target && result.error == expected;
+        const bool valid = !result.target && result.error == expected;
+        if (!valid)
+            std::printf("broker_rejection sequence=%llu operation=%lu expected=%lu observed=%lu target=%d\n",
+                        static_cast<unsigned long long>(offer.sequence), offer.operation, expected,
+                        result.error, result.target != 0);
+        return valid;
     };
     bool valid = rejected(Offer{0, 0, 3, 0}, ERROR_INVALID_PARAMETER) &&
                  rejected(Offer{next_sequence++, 0, 3, 0}, ERROR_INVALID_HANDLE) &&
                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(event), 3, 0}, ERROR_INVALID_HANDLE) &&
                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(inherited), 3, 0}, ERROR_ACCESS_DENIED) &&
-                 rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(event), 2, 0}, ERROR_INVALID_PARAMETER) &&
-                 rejected(Offer{next_sequence++, 0, 3, 1}, ERROR_INVALID_PARAMETER);
+                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(event), 4, 0}, ERROR_INVALID_PARAMETER) &&
+                  rejected(Offer{next_sequence++, 0, 3, 1}, ERROR_INVALID_PARAMETER) &&
+                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(event), 2, 0}, ERROR_INVALID_HANDLE) &&
+                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(inherited), 2, 0}, ERROR_INVALID_HANDLE) &&
+                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(readonly), 2, 0}, ERROR_INVALID_PARAMETER);
     CloseHandle(event);
-    std::printf("broker_export_refusals=%d count=6\n", valid);
+    CloseHandle(readonly);
+    std::printf("broker_export_refusals=%d count=9\n", valid);
     return valid;
 }
 
@@ -99,8 +116,15 @@ extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options)
         SetLastError(result.error);
         return 0;
     }
-    if (!CloseHandle(reinterpret_cast<HANDLE>(source)))
+    if ((options & DUPLICATE_CLOSE_SOURCE) && !CloseHandle(reinterpret_cast<HANDLE>(source)))
         return 0;
+    if (!(options & DUPLICATE_CLOSE_SOURCE))
+    {
+        DWORD flags = 0;
+        if (!GetHandleInformation(reinterpret_cast<HANDLE>(source), &flags))
+            return 0;
+        std::printf("broker_copy_source_retained=true\n");
+    }
     exported = offer;
     return result.target;
 }
@@ -108,7 +132,7 @@ extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options)
 extern "C" bool finish_ipc_export(bool sandboxed)
 {
     const auto replay = exchange(exported);
-    const auto duplicate = exchange(Offer{next_sequence++, exported.source, 3, 0});
+    const auto duplicate = exchange(Offer{next_sequence++, exported.source, exported.operation, 0});
     const auto result = exchange(Offer{next_sequence++, 0, 0, 0});
     HANDLE parent = OpenProcess(PROCESS_DUP_HANDLE, FALSE, parent_pid);
     const DWORD access = parent ? ERROR_SUCCESS : GetLastError();
@@ -126,15 +150,35 @@ extern "C" bool finish_ipc_export(bool sandboxed)
     return valid;
 }
 
+static DWORD adopt_mapping(HANDLE candidate, HANDLE &adopted)
+{
+    if (!DuplicateHandle(GetCurrentProcess(), candidate, GetCurrentProcess(), &adopted,
+                         FILE_MAP_READ | FILE_MAP_WRITE, FALSE, 0))
+        return GetLastError();
+    void *view = MapViewOfFile(adopted, FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, mapping_bytes);
+    if (!view)
+    {
+        const DWORD error = GetLastError();
+        std::printf("broker_mapping_view_refused=%lu\n", error);
+        return error;
+    }
+    MEMORY_BASIC_INFORMATION information{};
+    const bool valid = VirtualQuery(view, &information, sizeof(information)) == sizeof(information) &&
+                       information.Type == MEM_MAPPED && information.State == MEM_COMMIT &&
+                       information.Protect == PAGE_READWRITE && information.RegionSize >= mapping_bytes;
+    UnmapViewOfFile(view);
+    return valid ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+
 extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline)
 {
-    // shortcut: one sender in a disposable parent, add cancellation cleanup before production use.
+    // shortcut: one sender or 14-byte mapping view, add length framing and cancellation cleanup before production use.
     DWORD ready = 0;
     if (!read_until(input, &ready, sizeof(ready), deadline) || ready != completed)
         return false;
     uintptr_t sequence = 1;
     unsigned accepted = 0, rejected = 0;
-    for (unsigned count = 0; count < 10; ++count)
+    for (unsigned count = 0; count < 13; ++count)
     {
         Offer offer{};
         if (!read_until(input, &offer, sizeof(offer), deadline))
@@ -145,11 +189,11 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
         else
         {
             ++sequence;
-            if (offer.reserved || (offer.operation != 0 && offer.operation != 3))
+            if (offer.reserved || (offer.operation != 0 && offer.operation != 2 && offer.operation != 3))
                 response.error = ERROR_INVALID_PARAMETER;
             else if (!offer.operation)
             {
-                if (offer.source || accepted != 1 || rejected != 8)
+                if (offer.source || accepted != 1 || rejected != 11)
                     return false;
                 std::printf("broker_exports_verified=1 rejected=%u child=%lu\n", rejected, GetProcessId(child));
                 return write_value(output, &response, sizeof(response));
@@ -165,7 +209,9 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                     response.error = ERROR_INVALID_HANDLE;
                 else
                 {
-                    if (GetFileType(candidate) != FILE_TYPE_PIPE ||
+                    if (offer.operation == 2)
+                        response.error = adopt_mapping(candidate, adopted);
+                    else if (GetFileType(candidate) != FILE_TYPE_PIPE ||
                         !GetNamedPipeInfo(candidate, &flags, nullptr, nullptr, nullptr) || (flags & PIPE_SERVER_END))
                         response.error = ERROR_INVALID_HANDLE;
                     else if (!GetNamedPipeServerProcessId(candidate, &owner) || owner != GetProcessId(child))
@@ -173,12 +219,20 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                     else if (!DuplicateHandle(GetCurrentProcess(), candidate, GetCurrentProcess(), &adopted,
                                                FILE_GENERIC_READ | FILE_GENERIC_WRITE, FALSE, 0))
                         response.error = GetLastError();
-                    else
-                    {
-                        response.target = reinterpret_cast<uintptr_t>(adopted);
-                        ++accepted;
-                    }
                     CloseHandle(candidate);
+                    if (response.error == ERROR_SUCCESS)
+                    {
+                        DWORD flags = HANDLE_FLAG_INHERIT;
+                        if (!GetHandleInformation(adopted, &flags) || (flags & HANDLE_FLAG_INHERIT))
+                            response.error = ERROR_INVALID_HANDLE;
+                        else
+                        {
+                            response.target = reinterpret_cast<uintptr_t>(adopted);
+                            ++accepted;
+                        }
+                    }
+                    if (adopted && response.error != ERROR_SUCCESS)
+                        CloseHandle(adopted);
                 }
             }
         }
