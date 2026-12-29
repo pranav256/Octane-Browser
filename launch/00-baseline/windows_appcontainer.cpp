@@ -20,7 +20,7 @@ extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, ui
     DWORD message = 0, bytes = 0;
     HANDLE input = reinterpret_cast<HANDLE>(pipe);
     BOOL read = ReadFile(input, &message, sizeof(message), &bytes, nullptr);
-#ifndef ENDPOINT_TRANSFER_PROBE
+#if !defined(ENDPOINT_TRANSFER_PROBE) && !defined(CHILD_ENDPOINT_PROBE)
     CloseHandle(input);
 #endif
     if (!read || bytes != sizeof(message) || message != completion_challenge)
@@ -28,7 +28,9 @@ extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, ui
     HANDLE output = reinterpret_cast<HANDLE>(reply);
     message += 1;
     BOOL sent = WriteFile(output, &message, sizeof(message), &bytes, nullptr);
+#ifndef CHILD_ENDPOINT_PROBE
     CloseHandle(output);
+#endif
     if (!sent || bytes != sizeof(message))
         return 1;
 
@@ -264,6 +266,10 @@ extern "C" bool receive_endpoints(uintptr_t pipe, uintptr_t *rx, uintptr_t *tx)
 }
 #endif
 
+#ifdef CHILD_ENDPOINT_PROBE
+extern "C" bool verify_child_endpoints(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline);
+#endif
+
 static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, HANDLE rx, HANDLE tx)
 {
     wchar_t executable[MAX_PATH];
@@ -313,11 +319,16 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
             return DWORD{255};
         }
         // Keeping a second writer open in the parent would hide an early disconnect.
+#ifdef CHILD_ENDPOINT_PROBE
+        CloseHandle(writer);
+        writer = nullptr;
+#else
         if (paint)
         {
             CloseHandle(writer);
             writer = nullptr;
         }
+#endif
         HANDLE token = nullptr;
         DWORD is_container = 0, size = 0, code = 255;
         BOOL measured = OpenProcessToken(child.hProcess, TOKEN_QUERY, &token) &&
@@ -334,6 +345,10 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
             std::printf("endpoint_offer_failed=%lu\n", GetLastError());
             resumed = false;
         }
+#endif
+#ifdef CHILD_ENDPOINT_PROBE
+        if (resumed && !verify_child_endpoints(child.hProcess, reply, output, deadline))
+            resumed = false;
 #endif
         DWORD total = 0;
         const auto frames = resumed && paint ? read_frames(reply, output, child.hProcess, endpoint, deadline, total)

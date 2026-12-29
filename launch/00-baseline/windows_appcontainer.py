@@ -22,6 +22,7 @@ Use --script-control with the same libraries plus script_traits before native
 directories for live preference updates and script exit over the transferred pipes.
 Use --live-engine with the four --engine libraries, then servo_base, servo_config,
 postcard and crossbeam_channel for parent-owned title callbacks and native link activation.
+Use --child-endpoints without libraries for child-created local pipes adopted by the parent.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
@@ -51,6 +52,7 @@ def run(*args: str | Path, timeout: int = 60) -> str:
 
 def main() -> int:
     source = Path(__file__).resolve()
+    child_endpoints = sys.argv[1] == "--child-endpoints"
     live = sys.argv[1] == "--live-engine"
     engine = live or sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
     process_wait = sys.argv[1] == "--process-wait"
@@ -60,7 +62,9 @@ def main() -> int:
     transfer = live or startup or sys.argv[1] == "--endpoints"
     channels = not live and (process_wait or transfer or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels"))
     preferences = sys.argv[1] == "--preferences"
-    if engine:
+    if child_endpoints:
+        probe = source.with_name("windows_child_endpoints.cpp")
+    elif engine:
         probe = source.with_name("windows_live_engine.rs") if live else source.with_name("windows_preferences.rs") if preferences else source.with_suffix(".rs")
         deps = Path(sys.argv[2]).resolve(strict=True).parent
         dependencies = ["--cfg", "servo_engine", "-L", f"dependency={deps}", "-C", "link-arg=/DEBUG:NONE"]
@@ -132,7 +136,7 @@ def main() -> int:
     owner = next(csv.reader([run("whoami.exe", "/user", "/fo", "csv", "/nh")]))[1]
     if not owner.startswith("S-1-"):
         raise ValueError("Unexpected user SID")
-    print(run("rustc", "-V"), probe.name if channels or engine else ipc.name, flush=True)
+    print(run("rustc", "-V"), probe.name if child_endpoints or channels or engine else ipc.name, flush=True)
     with tempfile.TemporaryDirectory(prefix="octane-appcontainer-") as folder:
         root = Path(folder)
         obj = root / "launcher.obj"
@@ -142,10 +146,17 @@ def main() -> int:
         run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
             *(["/DPROCESS_WAIT_PROBE"] if process_wait else []),
             *(["/DENDPOINT_TRANSFER_PROBE"] if transfer else []),
+            *(["/DCHILD_ENDPOINT_PROBE"] if child_endpoints else []),
             "/c", source.with_suffix(".cpp"), f"/Fo{obj}")
-        run("rustc", "--edition=2024", "-Dwarnings", probe, *dependencies,
-            "-C", "linker=lld-link.exe", "-C", f"link-arg={obj}",
-            "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180 if engine or failure else 60)
+        if child_endpoints:
+            child_obj = root / "child.obj"
+            run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
+                "/c", probe, f"/Fo{child_obj}")
+            run("lld-link.exe", obj, child_obj, "userenv.lib", "advapi32.lib", f"/out:{exe}")
+        else:
+            run("rustc", "--edition=2024", "-Dwarnings", probe, *dependencies,
+                "-C", "linker=lld-link.exe", "-C", f"link-arg={obj}",
+                "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180 if engine or failure else 60)
         print("binary_sha256=" + hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
         # Grant read/execute only on disposable runtime copies, never the build or marker.
         if engine and (dlls := list(deps.parent.glob("*.dll"))):
