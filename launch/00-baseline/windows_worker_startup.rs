@@ -27,6 +27,7 @@ use windows_namespace_pipe::{
     ALLOCATE, RECEIVE, REPLY_PORT, REQUEST_PORT, provider, wait_for_frame,
 };
 
+const ISOLATION: &str = "isolation-notify";
 const MODE: &str = "OCTANE_WORKER_PROBE";
 const REJECTION: &str = "script namespace broker not configured: NotConnected";
 const BOOTSTRAP_FAILURE: &str = "Content process startup failed: Disconnected";
@@ -45,7 +46,7 @@ fn expects_worker_error(mode: &str) -> bool {
 }
 
 fn uses_broker(mode: &str) -> bool {
-    matches!(mode, "broker" | "shared-broker") || expects_worker_error(mode)
+    matches!(mode, "broker" | "shared-broker" | ISOLATION) || expects_worker_error(mode)
 }
 
 fn open_broker(requests: BrokerRequests) -> io::Result<(io::PipeReader, io::PipeWriter)> {
@@ -53,6 +54,14 @@ fn open_broker(requests: BrokerRequests) -> io::Result<(io::PipeReader, io::Pipe
     let (rx, mut output) = io::pipe()?;
     let mode = std::env::var(MODE).unwrap();
     let mut brokers = BROKERS.lock().unwrap();
+    if mode == ISOLATION {
+        // The sibling finishes both workers before we create the second WebView.
+        let sibling = brokers.is_empty();
+        output.write_all(&[u8::from(sibling)])?;
+        if !sibling {
+            return Ok((rx, tx));
+        }
+    }
     let page_only = mode.starts_with("shared-") && brokers.is_empty();
     brokers.push(std::thread::Builder::new().spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -108,10 +117,10 @@ fn open_broker(requests: BrokerRequests) -> io::Result<(io::PipeReader, io::Pipe
 }
 
 #[derive(Default)]
-struct Startup(Cell<bool>);
+struct Startup(Cell<Option<servo::WebViewId>>);
 
 impl WebViewDelegate for Startup {
-    fn notify_crashed(&self, _: WebView, reason: String, _: Option<String>) {
+    fn notify_crashed(&self, view: WebView, reason: String, _: Option<String>) {
         let mode = std::env::var(MODE).unwrap();
         if matches!(
             mode.as_str(),
@@ -121,7 +130,8 @@ impl WebViewDelegate for Startup {
         } else {
             assert_eq!(reason, REJECTION);
         }
-        self.0.set(true);
+        assert_eq!(self.0.replace(Some(view.id())), None, "duplicate crash");
+        eprintln!("delegate crash {:?}: {reason}", view.id());
     }
 }
 
@@ -210,6 +220,7 @@ fn main() {
                 "shared-manager-disconnect",
                 "missing",
                 "missing-notify",
+                ISOLATION,
                 "early-exit",
                 "early-exit-notify",
                 "payload-read",
@@ -227,7 +238,21 @@ fn main() {
                 assert!(trace.contains("content process "));
                 assert!(!trace.contains("panicked at"));
                 assert!(!trace.contains("worker timeout"));
-                if mode.starts_with("missing")
+                if mode == ISOLATION {
+                    assert_eq!(trace.matches("delegate crash ").count(), 1);
+                    let sibling_pid = trace
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content process "))
+                        .unwrap();
+                    assert!(trace.lines().any(|line| {
+                        line.strip_prefix("memory profiler retained sibling pid=")
+                            == Some(sibling_pid)
+                    }));
+                    assert!(
+                        trace.contains("owner crashes=1 sibling crashes=0 saved=42 title=after:42")
+                    );
+                    assert!(trace.contains("isolation shutdown complete"));
+                } else if mode.starts_with("missing")
                     || mode.starts_with("early-exit")
                     || mode.ends_with("-notify")
                 {
@@ -264,14 +289,24 @@ fn main() {
                     .filter_map(|line| line.strip_prefix("parent namespace "))
                     .collect();
                 assert_eq!(requests, issued);
-                let children = if mode.starts_with("shared-") { 2 } else { 1 };
+                let children = if mode.starts_with("shared-") || mode == ISOLATION {
+                    2
+                } else {
+                    1
+                };
                 assert_eq!(trace.matches("content process ").count(), children);
                 assert_eq!(
                     trace.matches("broker joined").count(),
-                    if uses_broker(mode) { children } else { 0 }
+                    if mode == ISOLATION {
+                        1
+                    } else if uses_broker(mode) {
+                        children
+                    } else {
+                        0
+                    }
                 );
                 match mode {
-                    "broker" | "shared-broker" => {
+                    "broker" | "shared-broker" | ISOLATION => {
                         assert_eq!(requests.len(), 2);
                         assert_ne!(requests[0], requests[1]);
                     }
@@ -293,10 +328,27 @@ fn main() {
             }
         }
         [flag] if flag == "--page" => {
+            let shutdown = (std::env::var(MODE).unwrap() == ISOLATION).then(|| {
+                let (done, wait) = std::sync::mpsc::channel();
+                let watchdog = std::thread::spawn(move || {
+                    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        wait.recv_timeout(Duration::from_secs(30))
+                    {
+                        eprintln!("isolation timeout including shutdown");
+                        std::process::exit(1);
+                    }
+                });
+                (done, watchdog)
+            });
             run_page();
             for broker in BROKERS.lock().unwrap().drain(..) {
                 broker.join().unwrap();
                 eprintln!("broker joined");
+            }
+            if let Some((done, watchdog)) = shutdown {
+                done.send(()).unwrap();
+                watchdog.join().unwrap();
+                eprintln!("isolation shutdown complete");
             }
         }
         [flag, token] if flag == "--content-process" => {
@@ -323,7 +375,15 @@ fn main() {
                 drop(receiver);
                 return;
             }
-            if uses_broker(&mode) {
+            let install = if mode == ISOLATION {
+                let mut role = [0];
+                io::stdin().read_exact(&mut role).unwrap();
+                assert!(role[0] <= 1);
+                role[0] == 1
+            } else {
+                uses_broker(&mode)
+            };
+            if install {
                 let mut allocate = provider(
                     io::stdout()
                         .as_handle()
@@ -366,6 +426,96 @@ fn main() {
     }
 }
 
+fn check_isolation(servo: servo::Servo, context: Rc<SoftwareRenderingContext>) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let spin_until = |stage: &str, ready: &dyn Fn() -> bool| {
+        while !ready() {
+            assert!(Instant::now() < deadline, "isolation timeout: {stage}");
+            servo.spin_event_loop();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let healthy = Rc::new(Startup::default());
+    let sibling = WebViewBuilder::new(&servo, context.clone())
+        .delegate(healthy.clone())
+        .url(Url::parse(PAGE).unwrap())
+        .build();
+    spin_until("sibling workers", &|| {
+        sibling.load_status() == servo::LoadStatus::Complete
+            && sibling.page_title().as_deref() == Some("result:40")
+    });
+    let evaluate = |stage: &str, script: &str| {
+        let done = Rc::new(Cell::new(false));
+        let completed = done.clone();
+        sibling.evaluate_javascript(script, move |value| {
+            assert!(
+                matches!(value, Ok(servo::JSValue::Boolean(true))),
+                "{value:?}"
+            );
+            completed.set(true);
+        });
+        spin_until(stage, &|| done.get());
+    };
+    evaluate(
+        "seed",
+        "(window.saved = Number(document.title.slice(7))) === 40",
+    );
+    let content_pid = || {
+        let (callback, reports) = generic_channel::GenericCallback::new_blocking().unwrap();
+        servo.create_memory_report(callback);
+        let pid = Cell::new(None);
+        spin_until("memory report", &|| match reports.try_recv() {
+            Ok(report) => {
+                assert_eq!(report.results.len(), 2);
+                let parent = report.results.iter().find(|p| p.is_main_process).unwrap();
+                assert_eq!(parent.pid, std::process::id());
+                assert!(!parent.reports.is_empty());
+                let child = report.results.iter().find(|p| !p.is_main_process).unwrap();
+                assert!(!child.reports.is_empty());
+                pid.set(Some(child.pid));
+                true
+            }
+            Err(TryReceiveError::Empty) => false,
+            Err(TryReceiveError::ReceiveError(_)) => panic!("memory profiler disconnected"),
+        });
+        pid.get().unwrap()
+    };
+    let pid = content_pid();
+    eprintln!("sibling {:?} result:40 saved=40 pid={pid}", sibling.id());
+
+    let failed = Rc::new(Startup::default());
+    let owner = WebViewBuilder::new(&servo, context)
+        .delegate(failed.clone())
+        .url(Url::parse("data:text/html,<title>unexpected startup</title>").unwrap())
+        .build();
+    assert_ne!(owner.id(), sibling.id());
+    eprintln!("owner {:?}", owner.id());
+    spin_until("owner crash", &|| {
+        failed.0.get().is_some() || healthy.0.get().is_some()
+    });
+    assert_eq!(healthy.0.get(), None);
+    assert_eq!(failed.0.get(), Some(owner.id()));
+    evaluate(
+        "sibling action",
+        "document.title === 'result:40' && (document.title = 'after:' + (window.saved += 2)) === 'after:42'",
+    );
+    spin_until("title delivery", &|| {
+        sibling.page_title().as_deref() == Some("after:42")
+    });
+    evaluate(
+        "readback",
+        "window.saved === 42 && document.title === 'after:42'",
+    );
+    // Keep both delegates registered while draining late notifications.
+    let settle = Instant::now() + Duration::from_millis(500);
+    spin_until("drain", &|| Instant::now() >= settle);
+    assert_eq!(content_pid(), pid);
+    eprintln!("memory profiler retained sibling pid={pid}");
+    assert_eq!(healthy.0.get(), None);
+    assert_eq!(failed.0.get(), Some(owner.id()));
+    eprintln!("owner crashes=1 sibling crashes=0 saved=42 title=after:42");
+}
+
 fn run_page() {
     let mode = std::env::var(MODE).unwrap();
     if uses_broker(&mode) {
@@ -388,6 +538,10 @@ fn run_page() {
             ..servo::Opts::default()
         })
         .build();
+    if mode == ISOLATION {
+        check_isolation(servo, context);
+        return;
+    }
     let startup = Rc::new(Startup::default());
     let mut url = Url::parse(if mode.starts_with("shared-") {
         SHARED_PAGE
@@ -410,7 +564,7 @@ fn run_page() {
         });
     loop {
         servo.spin_event_loop();
-        if startup.0.get() {
+        if startup.0.get().is_some() {
             assert!(mode.ends_with("-notify"));
             eprintln!("embedder notified");
             return;
