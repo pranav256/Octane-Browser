@@ -20,18 +20,36 @@ use servo::{
 };
 use servo_base::generic_channel::{self, ReceiveError, TryReceiveError};
 use servo_base::id::{PipelineNamespace, PipelineNamespaceRequest};
-use servo_constellation::{BrokerRequests, EventLoop, UnprivilegedContent};
+use servo_constellation::{BrokerRequests, EventLoop, FromScriptLogger, UnprivilegedContent};
 use url::Url;
-use windows_frame::{FRAME, OK, frame};
+use windows_frame::{frame, FRAME, OK};
 use windows_namespace_pipe::{
-    ALLOCATE, RECEIVE, REPLY_PORT, REQUEST_PORT, provider, wait_for_frame,
+    provider, wait_for_frame, ALLOCATE, RECEIVE, REPLY_PORT, REQUEST_PORT,
 };
 
 const ISOLATION: &str = "isolation-notify";
 const MODE: &str = "OCTANE_WORKER_PROBE";
 const REJECTION: &str = "script namespace broker not configured: NotConnected";
 const BOOTSTRAP_FAILURE: &str = "Content process startup failed: Disconnected";
+const PAYLOAD_INSPECTED: &str = "startup payload inspected by fixture";
 static BROKERS: Mutex<Vec<JoinHandle<()>>> = Mutex::new(Vec::new());
+
+fn process_handle_count() -> u32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessHandleCount(process: *mut std::ffi::c_void, count: *mut u32) -> i32;
+    }
+    let mut count = 0;
+    // SAFETY: the pseudo-handle identifies this process and count stays live for the call.
+    assert_ne!(
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) },
+        0,
+        "{}",
+        io::Error::last_os_error()
+    );
+    count
+}
 
 fn disconnect_at(mode: &str) -> Option<usize> {
     match mode {
@@ -122,7 +140,9 @@ struct Startup(Cell<Option<servo::WebViewId>>);
 impl WebViewDelegate for Startup {
     fn notify_crashed(&self, view: WebView, reason: String, _: Option<String>) {
         let mode = std::env::var(MODE).unwrap();
-        if matches!(
+        if mode == "payload-inspect-notify" {
+            assert_eq!(reason, PAYLOAD_INSPECTED);
+        } else if matches!(
             mode.as_str(),
             "early-exit-notify" | "payload-stall-notify" | "payload-drop-notify"
         ) {
@@ -224,6 +244,7 @@ fn main() {
                 "early-exit",
                 "early-exit-notify",
                 "payload-read",
+                "payload-inspect-notify",
                 "payload-drop-notify",
                 "payload-stall-notify",
             ] {
@@ -262,6 +283,10 @@ fn main() {
                     if mode.starts_with("payload-") {
                         assert!(trace.contains("bootstrap sender delivered"));
                         assert!(!trace.contains("receiver watchdog"));
+                        if mode == "payload-inspect-notify" {
+                            assert!(trace.contains("payload_graph=ScriptEventLoop"));
+                            assert!(trace.contains("prefs_bytes=262144 verified=true"));
+                        }
                         let elapsed = start.elapsed();
                         eprintln!("{mode} elapsed: {elapsed:?}");
                         if mode == "payload-stall-notify" {
@@ -328,26 +353,28 @@ fn main() {
             }
         }
         [flag] if flag == "--page" => {
-            let shutdown = (std::env::var(MODE).unwrap() == ISOLATION).then(|| {
-                let (done, wait) = std::sync::mpsc::channel();
-                let watchdog = std::thread::spawn(move || {
-                    if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                        wait.recv_timeout(Duration::from_secs(30))
-                    {
-                        eprintln!("isolation timeout including shutdown");
-                        std::process::exit(1);
-                    }
-                });
-                (done, watchdog)
+            let mode = std::env::var(MODE).unwrap();
+            let timeout = Duration::from_secs(if mode == "payload-stall-notify" {
+                45
+            } else {
+                30
+            });
+            let (done, wait) = std::sync::mpsc::channel();
+            let watchdog = std::thread::spawn(move || {
+                if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(timeout)
+                {
+                    eprintln!("page timeout including shutdown");
+                    std::process::exit(1);
+                }
             });
             run_page();
             for broker in BROKERS.lock().unwrap().drain(..) {
                 broker.join().unwrap();
                 eprintln!("broker joined");
             }
-            if let Some((done, watchdog)) = shutdown {
-                done.send(()).unwrap();
-                watchdog.join().unwrap();
+            done.send(()).unwrap();
+            watchdog.join().unwrap();
+            if mode == ISOLATION {
                 eprintln!("isolation shutdown complete");
             }
         }
@@ -360,7 +387,7 @@ fn main() {
             }
             if matches!(
                 mode.as_str(),
-                "payload-stall-notify" | "payload-drop-notify"
+                "payload-stall-notify" | "payload-drop-notify" | "payload-inspect-notify"
             ) {
                 let (sender, receiver) = ipc::channel::<UnprivilegedContent>().unwrap();
                 IpcSender::connect(token.clone())
@@ -368,6 +395,34 @@ fn main() {
                     .send(sender)
                     .unwrap();
                 eprintln!("bootstrap sender delivered");
+                if mode == "payload-inspect-notify" {
+                    let before = process_handle_count();
+                    let content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
+                    let UnprivilegedContent::ScriptEventLoop(info) = &content else {
+                        panic!("expected the script startup graph");
+                    };
+                    assert!(content.opts().multiprocess);
+                    let prefs_bytes = content
+                        .prefs()
+                        .dom_testbinding_preference_value_string_test
+                        .len();
+                    assert_eq!(prefs_bytes, 256 * 1024);
+                    let received = process_handle_count();
+                    assert!(received > before);
+                    // The custom child skips script startup, so report its deliberate rejection.
+                    FromScriptLogger::report_startup_failure(
+                        &info.initial_script_state.script_to_constellation_sender,
+                        info.initial_script_state.id,
+                        PAYLOAD_INSPECTED.into(),
+                    );
+                    drop(content);
+                    let dropped = process_handle_count();
+                    assert!(dropped < received);
+                    eprintln!(
+                        "payload_graph=ScriptEventLoop handles_before={before} handles_received={received} handles_dropped={dropped} prefs_bytes={prefs_bytes} verified=true"
+                    );
+                    return;
+                }
                 if mode == "payload-stall-notify" {
                     std::thread::sleep(Duration::from_secs(45));
                     panic!("receiver watchdog");
