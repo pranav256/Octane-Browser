@@ -31,6 +31,143 @@ def exercise(exe: Path, marker: Path, mode: str) -> int:
             raise
 
 
+def prepare_ipc_package(source: Path, package: Path, inherited: bool, brokered: bool) -> None:
+    shutil.copytree(source, package)
+    backend = package / "src/platform/windows/mod.rs"
+    original = backend.read_bytes()
+    old = json.dumps(r'\\.\pipe\rust-ipc-{}')
+    new = json.dumps(r'\\.\pipe\LOCAL\rust-ipc-{}')
+    old, new = old.encode(), new.encode()
+    if original.count(old) != 1:
+        raise ValueError("Expected exactly the pinned Windows pipe namespace")
+    modified = original.replace(old, new)
+    if inherited:
+        newline = b"\r\n" if b"\r\n" in original else b"\n"
+        entry = b"    pub fn connect(name: String) -> Result<OsIpcSender, WinError> {" + newline
+        hook = '''
+        // Test-only adoption of one identity-checked inherited endpoint.
+        if let Some(value) = name.strip_prefix("octane-inherited:") {
+            let (handle, parent) = value.split_once(':').unwrap_or(("", ""));
+            extern "C" { fn take_inherited_ipc(handle: usize, parent: u32) -> usize; }
+            let handle = unsafe { take_inherited_ipc(handle.parse().unwrap_or(0), parent.parse().unwrap_or(0)) };
+            if handle == 0 { return Err(WinError::from_thread()); }
+            return Ok(Self::from_handle(WinHandle::new(HANDLE(handle as _))));
+        }
+'''
+        if modified.count(entry) != 1:
+            raise ValueError("Expected exactly one pinned sender connect entry")
+        modified = modified.replace(entry, entry + hook.replace("\n", newline.decode()).encode())
+        if brokered:
+            entry = b"            let raw_handle = OpenProcess(PROCESS_DUP_HANDLE, false, server_pid)?;"
+            hook = '''            extern "C" { fn ipc_export_target(pipe: usize, parent: u32) -> bool; }
+            if ipc_export_target(self.handle.as_raw().0 as usize, server_pid) {
+                return Ok((WinHandle { handle: HANDLE(-2isize as _), remote: true }, server_pid));
+            }
+
+'''
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned remote process lookup")
+            modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
+            entry = b"        let mut new_handle: HANDLE = INVALID_HANDLE_VALUE;"
+            hook = '''        // Test-only broker marker, distinct from the current-process pseudo-handle.
+        if other_process.as_raw().0 as isize == -2 {
+            extern "C" { fn export_ipc_handle(handle: usize, flags: u32) -> usize; }
+            let remote = export_ipc_handle(handle.as_raw().0 as usize, flags.0);
+            if remote == 0 { return Err(WinError::from_thread()); }
+            let remote = WinHandle { handle: HANDLE(remote as _), remote: true };
+            drop(WinHandle { handle: remote.handle, remote: true });
+            return Ok(remote);
+        }
+
+'''
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned duplication function")
+            modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
+            entry = b"            if self.is_valid() {"
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned handle destructor")
+            modified = modified.replace(entry, b"            if self.is_valid() && !self.remote {")
+            edits = [
+                ("struct WinHandle {\n    handle: HANDLE,\n}",
+                 "struct WinHandle {\n    handle: HANDLE,\n    remote: bool,\n}", 1),
+                ("            handle: INVALID_HANDLE_VALUE,",
+                 "            handle: INVALID_HANDLE_VALUE,\n            remote: false,", 2),
+                ("        WinHandle { handle }", "        WinHandle { handle, remote: false }", 1),
+                ("        WinHandle::new(self.take_raw())",
+                 "        WinHandle { handle: self.take_raw(), remote: self.remote }", 1),
+            ]
+            for old_text, new_text, count in edits:
+                old_text = old_text.replace("\n", newline.decode()).encode()
+                new_text = new_text.replace("\n", newline.decode()).encode()
+                if modified.count(old_text) != count:
+                    raise ValueError("Expected pinned handle ownership representation")
+                modified = modified.replace(old_text, new_text)
+            entry = b"        let receiver = self.receiver;"
+            hook = '''        extern "C" { fn bind_ipc_receipt(receiver: usize) -> bool; }
+        if !unsafe { bind_ipc_receipt(self.receiver.reader.borrow().handle.as_raw().0 as usize) } {
+            return Err(WinError::from_thread().into());
+        }
+'''
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned one-shot accept")
+            modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
+            entry = b"    fn recover_handles(&mut self) -> Result<(), WinError> {"
+            hook = '''    fn recover_handles(&mut self, receiver: usize) -> Result<(), WinError> {
+                extern "C" {
+                    fn claim_ipc_exports(receiver: usize, target: u32, tickets: *mut usize,
+                        operations: *const u32, lengths: *const u64, count: usize) -> i32;
+                }
+                let mut tickets: Vec<usize> = self.channel_handles.iter().map(|&h| h as usize).collect();
+                let mut operations = vec![3u32; tickets.len()];
+                let mut lengths = vec![0u64; tickets.len()];
+                for &(handle, length) in &self.shmem_handles {
+                    tickets.push(handle as usize); operations.push(2); lengths.push(length);
+                }
+                if let Some((handle, length)) = self.big_data_receiver_handle {
+                    tickets.push(handle as usize); operations.push(3); lengths.push(length);
+                }
+                let claim = unsafe { claim_ipc_exports(receiver, self.target_process_id,
+                    tickets.as_mut_ptr(), operations.as_ptr(), lengths.as_ptr(), tickets.len()) };
+                if claim < 0 {
+                    return Err(WinError::from_thread().into());
+                }
+                if claim > 0 {
+                    let mut owned = tickets.into_iter();
+                    for handle in &mut self.channel_handles { *handle = owned.next().unwrap() as isize; }
+                    for (handle, _) in &mut self.shmem_handles { *handle = owned.next().unwrap() as isize; }
+                    if let Some((handle, _)) = &mut self.big_data_receiver_handle {
+                        *handle = owned.next().unwrap() as isize;
+                    }
+                    return Ok(());
+                }
+'''
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned out-of-band handle adoption")
+            modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode().rstrip(b"\r\n"))
+            start = b"    fn oob_data(&self) -> Option<OutOfBandMessage> {"
+            end = b"    fn size(&self) -> usize {"
+            if modified.count(start) != 1 or modified.count(end) != 1:
+                raise ValueError("Expected one pinned OOB parser")
+            parser = '''    fn oob_data(&self, receiver: usize) -> Result<Option<OutOfBandMessage>, WinError> {
+        if self.oob_len == 0 { return Ok(None); }
+        let mut oob = postcard::from_bytes::<OutOfBandMessage>(self.oob_bytes())
+            .map_err(|_| WinError::new(HRESULT(0x8007000du32 as i32), "Invalid OOB data"))?;
+        oob.recover_handles(receiver)?;
+        Ok(Some(oob))
+    }
+
+'''
+            a, b = modified.index(start), modified.index(end)
+            modified = modified[:a] + parser.replace("\n", newline.decode()).encode() + modified[b:]
+            entry = b"message.oob_data()"
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned OOB recovery caller")
+            modified = modified.replace(entry, b"message.oob_data(self.handle.as_raw().0 as usize)?")
+    backend.write_bytes(modified)
+    print("backend_original_sha256=" + hashlib.sha256(original).hexdigest(), flush=True)
+    print("backend_local_sha256=" + hashlib.sha256(backend.read_bytes()).hexdigest(), flush=True)
+
+
 def main() -> int:
     brokered = sys.argv[1:2] == ["--brokered"]
     inherited = brokered or sys.argv[1:2] == ["--inherited"]
@@ -70,140 +207,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="octane-ipc-namespace-") as folder:
         root = Path(folder)
         package = root / "ipc-channel"
-        shutil.copytree(source, package)
-        backend = package / "src/platform/windows/mod.rs"
-        original = backend.read_bytes()
-        old = json.dumps(r'\\.\pipe\rust-ipc-{}')
-        new = json.dumps(r'\\.\pipe\LOCAL\rust-ipc-{}')
-        old, new = old.encode(), new.encode()
-        if original.count(old) != 1:
-            raise ValueError("Expected exactly the pinned Windows pipe namespace")
-        modified = original.replace(old, new)
-        if inherited:
-            newline = b"\r\n" if b"\r\n" in original else b"\n"
-            entry = b"    pub fn connect(name: String) -> Result<OsIpcSender, WinError> {" + newline
-            hook = '''
-        // Test-only adoption of one identity-checked inherited endpoint.
-        if let Some(value) = name.strip_prefix("octane-inherited:") {
-            let (handle, parent) = value.split_once(':').unwrap_or(("", ""));
-            extern "C" { fn take_inherited_ipc(handle: usize, parent: u32) -> usize; }
-            let handle = unsafe { take_inherited_ipc(handle.parse().unwrap_or(0), parent.parse().unwrap_or(0)) };
-            if handle == 0 { return Err(WinError::from_thread()); }
-            return Ok(Self::from_handle(WinHandle::new(HANDLE(handle as _))));
-        }
-'''
-            if modified.count(entry) != 1:
-                raise ValueError("Expected exactly one pinned sender connect entry")
-            modified = modified.replace(entry, entry + hook.replace("\n", newline.decode()).encode())
-            if brokered:
-                entry = b"            let raw_handle = OpenProcess(PROCESS_DUP_HANDLE, false, server_pid)?;"
-                hook = '''            extern "C" { fn ipc_export_target(pipe: usize, parent: u32) -> bool; }
-            if ipc_export_target(self.handle.as_raw().0 as usize, server_pid) {
-                return Ok((WinHandle { handle: HANDLE(-2isize as _), remote: true }, server_pid));
-            }
-
-'''
-                if modified.count(entry) != 1:
-                    raise ValueError("Expected one pinned remote process lookup")
-                modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
-                entry = b"        let mut new_handle: HANDLE = INVALID_HANDLE_VALUE;"
-                hook = '''        // Test-only broker marker, distinct from the current-process pseudo-handle.
-        if other_process.as_raw().0 as isize == -2 {
-            extern "C" { fn export_ipc_handle(handle: usize, flags: u32) -> usize; }
-            let remote = export_ipc_handle(handle.as_raw().0 as usize, flags.0);
-            if remote == 0 { return Err(WinError::from_thread()); }
-            let remote = WinHandle { handle: HANDLE(remote as _), remote: true };
-            drop(WinHandle { handle: remote.handle, remote: true });
-            return Ok(remote);
-        }
-
-'''
-                if modified.count(entry) != 1:
-                    raise ValueError("Expected one pinned duplication function")
-                modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
-                entry = b"            if self.is_valid() {"
-                if modified.count(entry) != 1:
-                    raise ValueError("Expected one pinned handle destructor")
-                modified = modified.replace(entry, b"            if self.is_valid() && !self.remote {")
-                edits = [
-                    ("struct WinHandle {\n    handle: HANDLE,\n}",
-                     "struct WinHandle {\n    handle: HANDLE,\n    remote: bool,\n}", 1),
-                    ("            handle: INVALID_HANDLE_VALUE,",
-                     "            handle: INVALID_HANDLE_VALUE,\n            remote: false,", 2),
-                    ("        WinHandle { handle }", "        WinHandle { handle, remote: false }", 1),
-                    ("        WinHandle::new(self.take_raw())",
-                     "        WinHandle { handle: self.take_raw(), remote: self.remote }", 1),
-                ]
-                for old_text, new_text, count in edits:
-                    old_text = old_text.replace("\n", newline.decode()).encode()
-                    new_text = new_text.replace("\n", newline.decode()).encode()
-                    if modified.count(old_text) != count:
-                        raise ValueError("Expected pinned handle ownership representation")
-                    modified = modified.replace(old_text, new_text)
-                entry = b"        let receiver = self.receiver;"
-                hook = '''        extern "C" { fn bind_ipc_receipt(receiver: usize) -> bool; }
-        if !unsafe { bind_ipc_receipt(self.receiver.reader.borrow().handle.as_raw().0 as usize) } {
-            return Err(WinError::from_thread().into());
-        }
-'''
-                if modified.count(entry) != 1:
-                    raise ValueError("Expected one pinned one-shot accept")
-                modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
-                entry = b"    fn recover_handles(&mut self) -> Result<(), WinError> {"
-                hook = '''    fn recover_handles(&mut self, receiver: usize) -> Result<(), WinError> {
-                extern "C" {
-                    fn claim_ipc_exports(receiver: usize, target: u32, tickets: *mut usize,
-                        operations: *const u32, lengths: *const u64, count: usize) -> i32;
-                }
-                let mut tickets: Vec<usize> = self.channel_handles.iter().map(|&h| h as usize).collect();
-                let mut operations = vec![3u32; tickets.len()];
-                let mut lengths = vec![0u64; tickets.len()];
-                for &(handle, length) in &self.shmem_handles {
-                    tickets.push(handle as usize); operations.push(2); lengths.push(length);
-                }
-                if let Some((handle, length)) = self.big_data_receiver_handle {
-                    tickets.push(handle as usize); operations.push(3); lengths.push(length);
-                }
-                let claim = unsafe { claim_ipc_exports(receiver, self.target_process_id,
-                    tickets.as_mut_ptr(), operations.as_ptr(), lengths.as_ptr(), tickets.len()) };
-                if claim < 0 {
-                    return Err(WinError::from_thread().into());
-                }
-                if claim > 0 {
-                    let mut owned = tickets.into_iter();
-                    for handle in &mut self.channel_handles { *handle = owned.next().unwrap() as isize; }
-                    for (handle, _) in &mut self.shmem_handles { *handle = owned.next().unwrap() as isize; }
-                    if let Some((handle, _)) = &mut self.big_data_receiver_handle {
-                        *handle = owned.next().unwrap() as isize;
-                    }
-                    return Ok(());
-                }
-'''
-                if modified.count(entry) != 1:
-                    raise ValueError("Expected one pinned out-of-band handle adoption")
-                modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode().rstrip(b"\r\n"))
-                start = b"    fn oob_data(&self) -> Option<OutOfBandMessage> {"
-                end = b"    fn size(&self) -> usize {"
-                if modified.count(start) != 1 or modified.count(end) != 1:
-                    raise ValueError("Expected one pinned OOB parser")
-                parser = '''    fn oob_data(&self, receiver: usize) -> Result<Option<OutOfBandMessage>, WinError> {
-        if self.oob_len == 0 { return Ok(None); }
-        let mut oob = postcard::from_bytes::<OutOfBandMessage>(self.oob_bytes())
-            .map_err(|_| WinError::new(HRESULT(0x8007000du32 as i32), "Invalid OOB data"))?;
-        oob.recover_handles(receiver)?;
-        Ok(Some(oob))
-    }
-
-'''
-                a, b = modified.index(start), modified.index(end)
-                modified = modified[:a] + parser.replace("\n", newline.decode()).encode() + modified[b:]
-                entry = b"message.oob_data()"
-                if modified.count(entry) != 1:
-                    raise ValueError("Expected one pinned OOB recovery caller")
-                modified = modified.replace(entry, b"message.oob_data(self.handle.as_raw().0 as usize)?")
-        backend.write_bytes(modified)
-        print("backend_original_sha256=" + hashlib.sha256(original).hexdigest(), flush=True)
-        print("backend_local_sha256=" + hashlib.sha256(backend.read_bytes()).hexdigest(), flush=True)
+        prepare_ipc_package(source, package, inherited, brokered)
         local = root / "libipc_channel_local.rlib"
         print(run("rustc", "-V"), flush=True)
         print(run("rustc", "--crate-name", "ipc_channel", "--crate-type=rlib", "--edition=2021",

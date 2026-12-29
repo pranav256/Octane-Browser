@@ -2,6 +2,8 @@
 //! This checks real worker transport in unsandboxed content, not renderer containment.
 mod windows_frame;
 mod windows_namespace_pipe;
+#[cfg(feature = "brokered-graph")]
+mod windows_startup_graph;
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
@@ -140,7 +142,7 @@ struct Startup(Cell<Option<servo::WebViewId>>);
 impl WebViewDelegate for Startup {
     fn notify_crashed(&self, view: WebView, reason: String, _: Option<String>) {
         let mode = std::env::var(MODE).unwrap();
-        if mode == "payload-inspect-notify" {
+        if mode == "payload-inspect-notify" || mode.starts_with("payload-graph-") {
             assert_eq!(reason, PAYLOAD_INSPECTED);
         } else if matches!(
             mode.as_str(),
@@ -188,6 +190,10 @@ connect('first');
 
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
+    #[cfg(feature = "brokered-graph")]
+    if windows_startup_graph::run(&args) {
+        return;
+    }
     match args.as_slice() {
         [flag] if flag == "--silent-parent" => {
             let (server, token) =
@@ -381,6 +387,14 @@ fn main() {
         [flag, token] if flag == "--content-process" => {
             eprintln!("content process {}", std::process::id());
             let mode = std::env::var(MODE).unwrap();
+            #[cfg(feature = "brokered-graph")]
+            if mode.starts_with("payload-graph-") {
+                windows_startup_graph::forward(
+                    token.clone(),
+                    mode == "payload-graph-sandbox-notify",
+                );
+                return;
+            }
             if mode.starts_with("early-exit") {
                 eprintln!("exiting before connect");
                 std::process::exit(36);
