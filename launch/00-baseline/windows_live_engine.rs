@@ -29,6 +29,31 @@ const EXIT: u8 = 7;
 const PAGE_TITLE: &str = "Octane live page";
 const DESTINATION: &str = "data:text/html,Confirmed";
 const WAIT: Duration = Duration::from_secs(4);
+const WORKER_PAGE: &str = r#"<title>Waiting for worker</title>
+<a id='next' aria-label='Waiting' href='data:text/html,Confirmed'>Next</a>
+<script>
+const source = new Blob(['onmessage = e => postMessage(e.data * 2)'], {type:'text/javascript'});
+const url = URL.createObjectURL(source);
+function run(value) {
+    const worker = new Worker(url);
+    worker.onerror = () => document.title = 'worker error';
+    worker.onmessage = e => {
+        worker.terminate();
+        if (e.data !== value * 2) {
+            document.title = 'wrong worker result';
+            return;
+        }
+        if (value === 10) run(e.data);
+        else {
+            URL.revokeObjectURL(url);
+            document.title = 'Octane live page';
+            document.getElementById('next').setAttribute('aria-label', 'Continue');
+        }
+    };
+    worker.postMessage(value);
+}
+run(10);
+</script>"#;
 
 unsafe extern "C" {
     fn create_channel_pipes(
@@ -124,7 +149,8 @@ fn broker(mut input: File, mut output: File, session: u32) {
     assert!(received.try_recv().is_err());
     assert!(woken.try_recv().is_err());
     println!(
-        "live_engine=ok title_callback=true embedder_wake=true native_link=true destination_text=true rejected=5 session={session}"
+        "live_engine=ok title_callback=true embedder_wake=true native_link=true destination_text=true rejected=5 session={session} dedicated_workers={}",
+        if session > 2 { 2 } else { 0 }
     );
 }
 
@@ -155,43 +181,44 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     let session = u32::from_le_bytes(initial[1..5].try_into().unwrap());
     assert_ne!(session, 0);
     assert_eq!(initial, frame(INIT, session, &[]));
-    native_accessibility::verify_link_with(
-        "<title>Octane live page</title><a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>",
-        false,
-        |servo, view, action| {
-            let start = view.url();
-            while view.page_title().as_deref() != Some(PAGE_TITLE) {
-                assert!(Instant::now() < deadline, "native page title timed out");
-                servo.spin_event_loop();
+    let page = if session > 2 {
+        WORKER_PAGE
+    } else {
+        "<title>Octane live page</title><a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>"
+    };
+    native_accessibility::verify_link_with(page, false, |servo, view, action| {
+        let start = view.url();
+        while view.page_title().as_deref() != Some(PAGE_TITLE) {
+            assert!(Instant::now() < deadline, "native page title timed out");
+            servo.spin_event_loop();
+        }
+        let mut bytes = [0; MAX];
+        let title =
+            postcard::to_slice(&(view.id(), view.page_title().unwrap()), &mut bytes).unwrap();
+        output.write_all(&frame(TITLE, session, title)).unwrap();
+        let title = frame(REJECTED, session, title);
+        let target = postcard::to_slice(
+            &(view.id(), action.target_tree, action.target_node),
+            &mut bytes,
+        )
+        .unwrap();
+        output.write_all(&frame(TARGET, session, target)).unwrap();
+        let activate = frame(ACTIVATE, session, target);
+        let mut rejected = 0;
+        loop {
+            let command = receive(&mut input, deadline);
+            if command == activate {
+                break;
             }
-            let mut bytes = [0; MAX];
-            let title =
-                postcard::to_slice(&(view.id(), view.page_title().unwrap()), &mut bytes).unwrap();
-            output.write_all(&frame(TITLE, session, title)).unwrap();
-            let title = frame(REJECTED, session, title);
-            let target = postcard::to_slice(
-                &(view.id(), action.target_tree, action.target_node),
-                &mut bytes,
-            )
-            .unwrap();
-            output.write_all(&frame(TARGET, session, target)).unwrap();
-            let activate = frame(ACTIVATE, session, target);
-            let mut rejected = 0;
-            loop {
-                let command = receive(&mut input, deadline);
-                if command == activate {
-                    break;
-                }
-                rejected += 1;
-                assert!(rejected <= 5);
-                assert_eq!(view.page_title().as_deref(), Some(PAGE_TITLE));
-                assert_eq!(view.url(), start);
-                output.write_all(&title).unwrap();
-            }
-            assert_eq!(rejected, 5);
-            servo.forward_accessibility_action(action);
-        },
-    );
+            rejected += 1;
+            assert!(rejected <= 5);
+            assert_eq!(view.page_title().as_deref(), Some(PAGE_TITLE));
+            assert_eq!(view.url(), start);
+            output.write_all(&title).unwrap();
+        }
+        assert_eq!(rejected, 5);
+        servo.forward_accessibility_action(action);
+    });
     output
         .write_all(&frame(DONE, session, DESTINATION.as_bytes()))
         .unwrap();
@@ -210,7 +237,7 @@ fn main() -> ExitCode {
         ..Default::default()
     });
     let marker = wide(&args[0]);
-    for (session, restricted) in [(1, false), (2, true)] {
+    for (session, restricted) in [(1, false), (2, true), (3, false), (4, true)] {
         let (mut rx, mut tx, mut parent_tx, mut parent_rx) = (0, 0, 0, 0);
         // SAFETY: the launcher creates owned pipe handles and closes partial handles on error.
         assert_eq!(
