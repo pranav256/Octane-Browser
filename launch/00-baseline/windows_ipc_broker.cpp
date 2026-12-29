@@ -2,10 +2,15 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <climits>
 #include <cstdio>
+#include <cassert>
+#include <thread>
 
 constexpr DWORD completed = 0x4f43544f;
 constexpr SIZE_T mapping_bytes = sizeof("parent mapping") - 1;
+// The fixed tuple adds at most 64 encoded metadata bytes to the payload.
+constexpr uint64_t max_message_bytes = 262529 + 64;
 struct Offer
 {
     uintptr_t sequence;
@@ -24,6 +29,258 @@ static HANDLE requests = nullptr, replies = nullptr, inherited = nullptr;
 static DWORD parent_pid = 0;
 static uintptr_t next_sequence = 1;
 static Offer exported{};
+static unsigned duplicate_probe = 0;
+static bool invalid_ticket = false;
+static SRWLOCK transaction_lock = SRWLOCK_INIT;
+static thread_local uintptr_t expected_receipt = 0;
+static struct
+{
+    uintptr_t id = 0;
+    HANDLE receiver = nullptr;
+    HANDLE pending[4]{};
+    DWORD operations[4]{};
+    unsigned required = 0, accepted = 0, claimed = 0;
+    bool active = false;
+} transaction;
+
+struct TransactionLock
+{
+    TransactionLock() { AcquireSRWLockExclusive(&transaction_lock); }
+    ~TransactionLock() { ReleaseSRWLockExclusive(&transaction_lock); }
+};
+
+extern "C" uintptr_t begin_ipc_receipt(unsigned required)
+{
+    TransactionLock guard;
+    if (transaction.active || (required != 1 && required != 4) || transaction.id == UINTPTR_MAX / 8)
+        return 0;
+    ++transaction.id;
+    transaction.receiver = nullptr;
+    transaction.required = required;
+    transaction.accepted = transaction.claimed = 0;
+    transaction.active = true;
+    return transaction.id;
+}
+
+extern "C" void expect_ipc_receipt(uintptr_t id)
+{
+    expected_receipt = id;
+}
+
+static uintptr_t retain_ipc_export(uintptr_t id, HANDLE handle, DWORD operation)
+{
+    TransactionLock guard;
+    DWORD flags = 0;
+    bool valid = transaction.active && transaction.id == id && !transaction.claimed &&
+                 transaction.accepted < transaction.required &&
+                 GetHandleInformation(handle, &flags) && !(flags & HANDLE_FLAG_INHERIT);
+    for (HANDLE pending : transaction.pending)
+        valid = valid && (!pending || !CompareObjectHandles(handle, pending));
+    if (!valid)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    const unsigned slot = transaction.accepted++;
+    transaction.pending[slot] = handle;
+    transaction.operations[slot] = operation;
+    return id * 8 + slot + 1;
+}
+
+extern "C" bool bind_ipc_receipt(uintptr_t receiver)
+{
+    if (!expected_receipt)
+        return true;
+    TransactionLock guard;
+    if (!transaction.active || transaction.id != expected_receipt || transaction.receiver || !receiver)
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return false;
+    }
+    transaction.receiver = reinterpret_cast<HANDLE>(receiver);
+    return true;
+}
+
+extern "C" int claim_ipc_exports(uintptr_t receiver, DWORD target, uintptr_t *tickets,
+                                   const DWORD *operations, const uint64_t *lengths, size_t count)
+{
+    if (!expected_receipt)
+        return 0;
+    TransactionLock guard;
+    bool valid = transaction.active && transaction.id == expected_receipt &&
+                 transaction.receiver == reinterpret_cast<HANDLE>(receiver) && target == GetCurrentProcessId() &&
+                 transaction.accepted == transaction.required && !transaction.claimed &&
+                 count == transaction.required;
+    unsigned indices[4]{};
+    for (size_t i = 0; valid && i < count; ++i)
+    {
+        const uintptr_t slot = tickets[i] & 7;
+        valid = tickets[i] / 8 == transaction.id && slot > 0 && slot <= transaction.accepted;
+        if (!valid)
+            break;
+        indices[i] = static_cast<unsigned>(slot - 1);
+        valid = transaction.pending[indices[i]] && transaction.operations[indices[i]] == operations[i];
+        valid = valid && (operations[i] == 2 ? lengths[i] == mapping_bytes : lengths[i] <= max_message_bytes);
+        for (size_t j = 0; j < i; ++j)
+            valid = valid && indices[i] != indices[j];
+    }
+    if (!valid)
+    {
+        std::printf("broker_receipt_refused transaction=%llu expected=%llu receiver=%d target=%d accepted=%u required=%u count=%zu\n",
+                    static_cast<unsigned long long>(transaction.id), static_cast<unsigned long long>(expected_receipt),
+                    transaction.receiver == reinterpret_cast<HANDLE>(receiver), target == GetCurrentProcessId(),
+                    transaction.accepted, transaction.required, count);
+        for (size_t i = 0; i < count && i < 4; ++i)
+            std::printf("broker_receipt_item ticket=%llu operation=%lu bytes=%llu\n",
+                        static_cast<unsigned long long>(tickets[i]), operations[i],
+                        static_cast<unsigned long long>(lengths[i]));
+        SetLastError(ERROR_INVALID_HANDLE);
+        return -1;
+    }
+    // The receiver takes ownership before constructing any Rust handle wrappers.
+    for (size_t i = 0; i < count; ++i)
+    {
+        tickets[i] = reinterpret_cast<uintptr_t>(transaction.pending[indices[i]]);
+        transaction.pending[indices[i]] = nullptr;
+    }
+    transaction.claimed = static_cast<unsigned>(count);
+    std::printf("broker_parent_receipt=%llu handles=%zu verified=true\n",
+                static_cast<unsigned long long>(transaction.id), count);
+    return 1;
+}
+
+extern "C" unsigned end_ipc_receipt(uintptr_t id)
+{
+    TransactionLock guard;
+    if (!transaction.active || transaction.id != id)
+        return UINT_MAX;
+    transaction.active = false;
+    unsigned closed = 0;
+    bool valid = true;
+    for (HANDLE &handle : transaction.pending)
+    {
+        if (handle)
+        {
+            valid = CloseHandle(handle) && valid;
+            handle = nullptr;
+            ++closed;
+        }
+    }
+    valid = valid && closed + transaction.claimed == transaction.accepted;
+    std::printf("broker_cleanup accepted=%u claimed=%u closed=%u verified=%d\n",
+                transaction.accepted, transaction.claimed, closed, valid);
+    return valid ? closed : UINT_MAX;
+}
+
+extern "C" void check_ipc_receipts()
+{
+    HANDLE receiver = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    assert(receiver);
+    const auto endpoint = reinterpret_cast<uintptr_t>(receiver);
+    const DWORD pid = GetCurrentProcessId();
+    const uintptr_t id = begin_ipc_receipt(4);
+    assert(id && !begin_ipc_receipt(1));
+    expect_ipc_receipt(id);
+    assert(bind_ipc_receipt(endpoint) && !bind_ipc_receipt(endpoint));
+    uintptr_t original[4]{};
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        assert(handle && retain_ipc_export(id, handle, 3) == id * 8 + i + 1);
+        original[i] = reinterpret_cast<uintptr_t>(handle);
+        if (i == 0)
+        {
+            HANDLE alias = nullptr;
+            assert(DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &alias,
+                                   0, FALSE, DUPLICATE_SAME_ACCESS));
+            assert(!retain_ipc_export(id, alias, 3) && CloseHandle(alias));
+        }
+    }
+    for (unsigned fault = 0; fault < 10; ++fault)
+    {
+        uintptr_t tickets[4]{id * 8 + 1, id * 8 + 2, id * 8 + 3, id * 8 + 4};
+        DWORD operations[4]{3, 3, 3, 3};
+        uint64_t lengths[4]{};
+        size_t count = 4;
+        if (fault == 0) tickets[3] += 8;
+        if (fault == 1) tickets[3] = id * 8 + 7;
+        if (fault == 2) tickets[3] = tickets[0];
+        if (fault == 5) operations[3] = 2;
+        if (fault == 6) lengths[3] = max_message_bytes + 1;
+        if (fault == 7) count = 3;
+        if (fault == 8) expect_ipc_receipt(id + 1);
+        if (fault == 9) tickets[3] -= 8;
+        uintptr_t before[4]{};
+        for (unsigned i = 0; i < 4; ++i) before[i] = tickets[i];
+        assert(claim_ipc_exports(endpoint + (fault == 4 ? 1 : 0), pid + (fault == 3 ? 1 : 0),
+                                 tickets, operations, lengths, count) == -1);
+        expect_ipc_receipt(id);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            DWORD flags = 0;
+            assert(tickets[i] == before[i] && GetHandleInformation(reinterpret_cast<HANDLE>(original[i]), &flags));
+        }
+    }
+    assert(end_ipc_receipt(id + 1) == UINT_MAX);
+    uintptr_t tickets[4]{id * 8 + 1, id * 8 + 2, id * 8 + 3, id * 8 + 4};
+    DWORD operations[4]{3, 3, 3, 3};
+    uint64_t lengths[4]{};
+    assert(claim_ipc_exports(endpoint, pid, tickets, operations, lengths, 4) == 1);
+    assert(claim_ipc_exports(endpoint, pid, tickets, operations, lengths, 4) == -1);
+    HANDLE fresh[4]{};
+    unsigned reused = 0;
+    for (unsigned i = 0; i < 4; ++i)
+        assert(tickets[i] == original[i] && CloseHandle(reinterpret_cast<HANDLE>(tickets[i])));
+    for (HANDLE &handle : fresh)
+    {
+        handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        assert(handle);
+        for (uintptr_t old : original) reused += old == reinterpret_cast<uintptr_t>(handle);
+    }
+    assert(end_ipc_receipt(id) == 0);
+    for (HANDLE handle : fresh)
+    {
+        DWORD flags = 0;
+        assert(GetHandleInformation(handle, &flags) && CloseHandle(handle));
+    }
+    for (unsigned race = 0; race < 18; ++race)
+    {
+        const uintptr_t current = begin_ipc_receipt(1);
+        expect_ipc_receipt(current);
+        assert(current && bind_ipc_receipt(endpoint));
+        HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        uintptr_t ticket = retain_ipc_export(current, handle, 3);
+        assert(ticket);
+        int claimed = -2;
+        unsigned closed = UINT_MAX;
+        const auto claim = [&] {
+            expect_ipc_receipt(current);
+            claimed = claim_ipc_exports(endpoint, pid, &ticket, operations, lengths, 1);
+        };
+        if (race == 0) { closed = end_ipc_receipt(current); claim(); }
+        else if (race == 1) { claim(); closed = end_ipc_receipt(current); }
+        else
+        {
+            HANDLE start = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            assert(start);
+            std::thread adopting([&] { assert(WaitForSingleObject(start, 1000) == WAIT_OBJECT_0); claim(); });
+            std::thread cancelling([&] { assert(WaitForSingleObject(start, 1000) == WAIT_OBJECT_0); closed = end_ipc_receipt(current); });
+            assert(SetEvent(start));
+            adopting.join();
+            cancelling.join();
+            assert(CloseHandle(start));
+        }
+        assert((claimed == 1 && closed == 0) || (claimed == -1 && closed == 1));
+        DWORD flags = 0;
+        if (claimed == 1) assert(GetHandleInformation(handle, &flags) && CloseHandle(handle));
+        HANDLE later = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        assert(later && !retain_ipc_export(current, later, 3) && end_ipc_receipt(current) == UINT_MAX);
+        assert(GetHandleInformation(later, &flags) && CloseHandle(later));
+    }
+    expect_ipc_receipt(0);
+    assert(CloseHandle(receiver));
+    std::printf("broker_receipt_tests invalid_sets=10 atomic_claim=true cancel_orders=2 races=16 fresh_handles=4 reused=%u verified=true\n", reused);
+}
 
 static bool read_until(HANDLE input, void *data, DWORD length, ULONGLONG deadline)
 {
@@ -49,11 +306,13 @@ extern "C" void remember_inherited_ipc(HANDLE pipe)
     inherited = pipe;
 }
 
-extern "C" void initialize_ipc_export(uintptr_t input, uintptr_t output, DWORD parent)
+extern "C" void initialize_ipc_export(uintptr_t input, uintptr_t output, DWORD parent, bool combined, bool invalid)
 {
     replies = reinterpret_cast<HANDLE>(input);
     requests = reinterpret_cast<HANDLE>(output);
     parent_pid = parent;
+    duplicate_probe = combined ? 3u : 0u;
+    invalid_ticket = invalid;
 }
 
 extern "C" bool ipc_export_target(uintptr_t pipe, DWORD parent)
@@ -70,6 +329,8 @@ static Response exchange(const Offer &offer)
         return Response{offer.sequence, 0, ERROR_BROKEN_PIPE, 0};
     return response;
 }
+
+extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options);
 
 extern "C" bool check_ipc_export_refusals()
 {
@@ -102,9 +363,9 @@ extern "C" bool check_ipc_export_refusals()
                   rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(inherited), 2, 0}, ERROR_INVALID_HANDLE) &&
                   rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(readonly), 2, 0}, ERROR_INVALID_PARAMETER) &&
                   rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(replies), 3, 0}, ERROR_ACCESS_DENIED);
-    CloseHandle(event);
+    valid = !export_ipc_handle(reinterpret_cast<uintptr_t>(event), 3) && GetLastError() == ERROR_INVALID_HANDLE && valid;
     CloseHandle(readonly);
-    std::printf("broker_export_refusals=%d count=10\n", valid);
+    std::printf("broker_export_refusals=%d count=11\n", valid);
     return valid;
 }
 
@@ -114,8 +375,36 @@ extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options)
     const auto result = exchange(offer);
     if (result.error != ERROR_SUCCESS || !result.target)
     {
+        if (options & DUPLICATE_CLOSE_SOURCE)
+        {
+            const bool closed = CloseHandle(reinterpret_cast<HANDLE>(source)) != 0;
+            std::printf("broker_failed_move_closed=%d\n", closed);
+            if (!closed)
+            {
+                SetLastError(ERROR_GEN_FAILURE);
+                return 0;
+            }
+        }
         SetLastError(result.error);
         return 0;
+    }
+    const unsigned probe = options == 2 ? 1u : 2u;
+    if (duplicate_probe & probe)
+    {
+        duplicate_probe &= ~probe;
+        HANDLE alias = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(source), GetCurrentProcess(),
+                             &alias, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            return 0;
+        const auto duplicate = exchange(Offer{next_sequence++, reinterpret_cast<uintptr_t>(alias), options, 0});
+        CloseHandle(alias);
+        const bool refused = duplicate.error == ERROR_INVALID_HANDLE && !duplicate.target;
+        std::printf("broker_duplicate_with_capacity_refused=%d operation=%lu observed=%lu\n", refused, options, duplicate.error);
+        if (!refused)
+        {
+            SetLastError(ERROR_ALREADY_EXISTS);
+            return 0;
+        }
     }
     if ((options & DUPLICATE_CLOSE_SOURCE) && !CloseHandle(reinterpret_cast<HANDLE>(source)))
         return 0;
@@ -127,7 +416,35 @@ extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options)
         std::printf("broker_copy_source_retained=true\n");
     }
     exported = offer;
-    return result.target;
+    return result.target + (invalid_ticket ? 8 : 0);
+}
+
+extern "C" bool abort_ipc_export(unsigned fault)
+{
+    HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    if (!section)
+        return false;
+    const uintptr_t ticket = export_ipc_handle(reinterpret_cast<uintptr_t>(section), 2);
+    const bool closed = CloseHandle(section) != 0;
+    if (!ticket || !closed)
+        return false;
+    std::printf("broker_child_abort fault=%u pending_ticket=%llu\n", fault, static_cast<unsigned long long>(ticket));
+    std::fflush(stdout);
+    if (fault == 3)
+    {
+        Sleep(6000);
+        return false;
+    }
+    bool valid = fault == 1;
+    if (fault == 2)
+    {
+        const auto response = exchange(Offer{next_sequence++, 0, 99, 0});
+        valid = !response.target && response.error == ERROR_INVALID_PARAMETER && write_value(requests, &completed, 1);
+    }
+    valid = CloseHandle(requests) && valid;
+    valid = CloseHandle(replies) && valid;
+    requests = replies = nullptr;
+    return valid;
 }
 
 extern "C" bool finish_ipc_export(bool sandboxed)
@@ -173,15 +490,21 @@ static DWORD adopt_mapping(HANDLE candidate, HANDLE &adopted)
 
 extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required)
 {
-    // shortcut: one or four handles and a 14-byte mapping view, add framing and cancellation cleanup before production use.
-    if (required != 1 && required != 4)
-        return false;
+    // shortcut: one receipt thread and at most four exports, qualify actual content graphs before production use.
+    uintptr_t id = 0;
+    {
+        TransactionLock guard;
+        if (!transaction.active || transaction.required != required)
+            return false;
+        id = transaction.id;
+    }
     DWORD ready = 0;
     if (!read_until(input, &ready, sizeof(ready), deadline) || ready != completed)
         return false;
     uintptr_t sequence = 1;
     unsigned accepted = 0, rejected = 0;
-    for (unsigned count = 0; count < required + 13; ++count)
+    const unsigned refusals = required == 4 ? 15 : 13;
+    for (unsigned count = 0; count < required + refusals + 1; ++count)
     {
         Offer offer{};
         if (!read_until(input, &offer, sizeof(offer), deadline))
@@ -196,8 +519,21 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                 response.error = ERROR_INVALID_PARAMETER;
             else if (!offer.operation)
             {
-                if (offer.source || accepted != required || rejected != 12)
+                if (offer.source || accepted != required || rejected != refusals)
                     return false;
+                for (;;)
+                {
+                    {
+                        TransactionLock guard;
+                        if (!transaction.active || transaction.id != id)
+                            return false;
+                        if (transaction.claimed == required)
+                            break;
+                    }
+                    if (GetTickCount64() >= deadline)
+                        return false;
+                    Sleep(1);
+                }
                 std::printf("broker_exports_verified=%u rejected=%u child=%lu\n", accepted, rejected, GetProcessId(child));
                 return write_value(output, &response, sizeof(response));
             }
@@ -230,14 +566,11 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                     CloseHandle(candidate);
                     if (response.error == ERROR_SUCCESS)
                     {
-                        DWORD flags = HANDLE_FLAG_INHERIT;
-                        if (!GetHandleInformation(adopted, &flags) || (flags & HANDLE_FLAG_INHERIT))
-                            response.error = ERROR_INVALID_HANDLE;
+                        response.target = retain_ipc_export(id, adopted, offer.operation);
+                        if (!response.target)
+                            response.error = GetLastError();
                         else
-                        {
-                            response.target = reinterpret_cast<uintptr_t>(adopted);
                             ++accepted;
-                        }
                     }
                     if (adopted && response.error != ERROR_SUCCESS)
                         CloseHandle(adopted);
@@ -246,11 +579,7 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
         }
         rejected += response.error != ERROR_SUCCESS;
         if (!write_value(output, &response, sizeof(response)))
-        {
-            if (response.target)
-                CloseHandle(reinterpret_cast<HANDLE>(response.target));
             return false;
-        }
     }
     return false;
 }

@@ -18,11 +18,27 @@ unsafe extern "C" {
         sandboxed: bool,
     ) -> i32;
     #[cfg(brokered_bootstrap)]
-    fn initialize_ipc_export(input: usize, output: usize, parent: u32);
+    fn initialize_ipc_export(
+        input: usize,
+        output: usize,
+        parent: u32,
+        combined: bool,
+        invalid: bool,
+    );
     #[cfg(brokered_bootstrap)]
     fn check_ipc_export_refusals() -> bool;
     #[cfg(brokered_bootstrap)]
     fn finish_ipc_export(sandboxed: bool) -> bool;
+    #[cfg(brokered_bootstrap)]
+    fn begin_ipc_receipt(required: u32) -> usize;
+    #[cfg(brokered_bootstrap)]
+    fn expect_ipc_receipt(id: usize);
+    #[cfg(brokered_bootstrap)]
+    fn end_ipc_receipt(id: usize) -> u32;
+    #[cfg(brokered_bootstrap)]
+    fn check_ipc_receipts();
+    #[cfg(brokered_bootstrap)]
+    fn abort_ipc_export(fault: u32) -> bool;
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -119,6 +135,7 @@ fn invalid_handle(error: &std::io::Error) -> bool {
 fn inherited_child(args: &[OsString]) -> u8 {
     let mode = args[5].to_str().unwrap();
     let combined = mode == "brokered-combined";
+    let invalid = mode == "brokered-stale-memory";
     let endpoint = args[6].to_str().unwrap();
     if matches!(mode, "inherited-event" | "inherited-server") {
         assert!(invalid_handle(
@@ -155,8 +172,19 @@ fn inherited_child(args: &[OsString]) -> u8 {
         let output = args[4].to_str().unwrap().parse().unwrap();
         // SAFETY: the launcher retained these two control handles for this child.
         unsafe {
-            initialize_ipc_export(input, output, parent);
+            initialize_ipc_export(input, output, parent, combined, invalid);
             assert!(check_ipc_export_refusals());
+        }
+        let fault = match mode {
+            "brokered-abort-disconnect" => 1,
+            "brokered-abort-malformed" => 2,
+            "brokered-abort-timeout" => 3,
+            _ => 0,
+        };
+        if fault != 0 {
+            // SAFETY: this child owns the pending export and control handles.
+            assert!(unsafe { abort_ipc_export(fault) });
+            return 41;
         }
     }
     let bytes = if mode.ends_with("-fragment") || combined {
@@ -186,6 +214,9 @@ fn inherited_child(args: &[OsString]) -> u8 {
         }
         Err(error) => panic!("inherited bootstrap {mode}: {error:?}"),
     }
+    if invalid {
+        return 41;
+    }
     if mode.ends_with("-sender") || combined {
         assert_eq!(
             receiver.try_recv_timeout(Duration::from_secs(1)).unwrap(),
@@ -213,6 +244,10 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
             "brokered-receiver",
             "brokered-fragment",
             "brokered-combined",
+            "brokered-stale-memory",
+            "brokered-abort-disconnect",
+            "brokered-abort-malformed",
+            "brokered-abort-timeout",
         ]
     } else {
         &[
@@ -226,18 +261,33 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
     };
     for &mode in cases {
         let combined = mode == "brokered-combined";
+        let aborting = mode.starts_with("brokered-abort-") || mode == "brokered-stale-memory";
         for sandboxed in [false, true] {
+            #[cfg(brokered_bootstrap)]
+            let receipt = if brokered {
+                // SAFETY: this parent runs one bounded broker transaction at a time.
+                let id = unsafe { begin_ipc_receipt(if combined { 4 } else { 1 }) };
+                assert_ne!(id, 0);
+                id
+            } else {
+                0
+            };
             let (server, name) = IpcOneShotServer::<Bootstrap>::new().unwrap();
             let (notify, reported) = std::sync::mpsc::channel();
             // This short-lived test process bounds children and never joins a refused accept.
             std::thread::spawn(move || {
-                if let Ok((_, (data, reply, memory, incoming))) = server.accept() {
+                #[cfg(brokered_bootstrap)]
+                // SAFETY: the parent binds this receipt to this one-shot receiver thread.
+                unsafe {
+                    expect_ipc_receipt(receipt)
+                };
+                let verified = if let Ok((_, (data, reply, memory, incoming))) = server.accept() {
                     let bytes = if mode.ends_with("-fragment") || combined {
                         262_529
                     } else {
                         16
                     };
-                    let verified = data == vec![71; bytes]
+                    data == vec![71; bytes]
                         && memory.as_deref()
                             == (mode.ends_with("-memory") || combined)
                                 .then_some(b"parent mapping".as_slice())
@@ -246,13 +296,16 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
                         && incoming.is_some() == (mode.ends_with("-receiver") || combined)
                         && incoming.is_none_or(|receiver| {
                             matches!(receiver.try_recv_timeout(Duration::from_secs(1)), Ok(42))
-                        });
-                    let _ = notify.send(verified);
-                }
+                        })
+                } else {
+                    false
+                };
+                let _ = notify.send(verified);
             });
             let name = wide(OsStr::new(&name));
             let mode_wide = wide(OsStr::new(mode));
             // SAFETY: all UTF-16 inputs remain live until the bounded child wait ends.
+            let started = std::time::Instant::now();
             let code = unsafe {
                 launch_inherited_ipc(
                     marker.as_ptr(),
@@ -261,7 +314,14 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
                     sandboxed,
                 )
             };
-            let expected = if matches!(mode, "inherited-event" | "inherited-server") {
+            #[cfg(brokered_bootstrap)]
+            if brokered {
+                // SAFETY: the child is reaped and this closes only unclaimed exports.
+                assert_eq!(unsafe { end_ipc_receipt(receipt) }, u32::from(aborting));
+            }
+            let expected = if aborting {
+                254
+            } else if matches!(mode, "inherited-event" | "inherited-server") {
                 40
             } else if sandboxed && mode != "inherited-data" && !brokered {
                 38
@@ -269,11 +329,21 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
                 0
             };
             assert_eq!(code, expected, "{mode} sandboxed={sandboxed}");
-            if code == 0 {
+            if aborting {
+                assert!(!reported.recv_timeout(Duration::from_secs(1)).unwrap());
+                if mode.ends_with("-timeout") {
+                    assert!(started.elapsed() >= Duration::from_secs(4));
+                    assert!(started.elapsed() < Duration::from_secs(10));
+                }
+                println!(
+                    "broker_abort_verified=true case={mode} sandboxed={sandboxed} elapsed_ms={}",
+                    started.elapsed().as_millis()
+                );
+            } else if code == 0 {
                 assert!(reported.recv_timeout(Duration::from_secs(1)).unwrap());
                 println!("parent_observed=true case={mode} sandboxed={sandboxed}");
             } else {
-                assert!(reported.try_recv().is_err());
+                assert!(!reported.try_recv().unwrap_or(false));
             }
         }
     }
@@ -292,6 +362,8 @@ fn main() -> ExitCode {
     }
     #[cfg(brokered_bootstrap)]
     if args[1] == "brokered" {
+        // SAFETY: the self-check owns all transactions before child launch.
+        unsafe { check_ipc_receipts() };
         inherited_parent(&wide(&args[0]), true);
         return ExitCode::SUCCESS;
     }
