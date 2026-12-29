@@ -274,7 +274,8 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
 extern "C" void remember_inherited_ipc(HANDLE pipe);
 #endif
 
-static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, HANDLE rx, HANDLE tx)
+static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, HANDLE rx, HANDLE tx,
+                  HANDLE namespace_input = nullptr, HANDLE namespace_output = nullptr)
 {
     wchar_t executable[MAX_PATH];
     DWORD length = GetModuleFileNameW(nullptr, executable, MAX_PATH);
@@ -305,14 +306,21 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
     HANDLE allowed[] = {input, writer};
     const size_t allowed_bytes = sizeof(allowed);
 #else
-    HANDLE allowed[] = {input, writer, rx, tx};
-    const size_t allowed_bytes = (2 + (rx != nullptr) + (tx != nullptr)) * sizeof(HANDLE);
+    HANDLE allowed[6]{};
+    size_t allowed_count = 0;
+    for (HANDLE handle : {input, writer, rx, tx, namespace_input, namespace_output})
+        if (handle)
+            allowed[allowed_count++] = handle;
+    const size_t allowed_bytes = allowed_count * sizeof(HANDLE);
 #endif
     const std::wstring command = L"\"" + std::wstring(executable) +
                                  (sandboxed ? L"\" --sandbox-child " : L"\" --child ") +
                                  std::to_wstring(GetCurrentProcessId()) + L" \"" + path + L"\" " +
                                  std::to_wstring(reinterpret_cast<uintptr_t>(input)) + L" " +
-                                 std::to_wstring(reinterpret_cast<uintptr_t>(writer)) + L" " + endpoint;
+                                  std::to_wstring(reinterpret_cast<uintptr_t>(writer)) + L" " + endpoint +
+                                  (namespace_input ? L" " + std::to_wstring(reinterpret_cast<uintptr_t>(namespace_input)) +
+                                                         L" " + std::to_wstring(reinterpret_cast<uintptr_t>(namespace_output))
+                                                   : L"");
     auto run = [&](STARTUPINFOW &info) {
         PROCESS_INFORMATION child{};
         std::wstring arguments = command;
@@ -519,7 +527,8 @@ extern "C" uintptr_t take_inherited_ipc(uintptr_t value, DWORD parent)
     return reinterpret_cast<uintptr_t>(adopted);
 }
 
-extern "C" int launch_inherited_ipc(const wchar_t *path, const wchar_t *name, const wchar_t *mode, bool sandboxed)
+static int launch_inherited_ipc_with_pipes(const wchar_t *path, const wchar_t *name, const wchar_t *mode,
+                                          bool sandboxed, HANDLE input, HANDLE output)
 {
     SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
     const std::wstring pipe_name = L"\\\\.\\pipe\\LOCAL\\rust-ipc-" + std::wstring(name);
@@ -537,9 +546,70 @@ extern "C" int launch_inherited_ipc(const wchar_t *path, const wchar_t *name, co
     const std::wstring endpoint = std::wstring(mode) + L" octane-inherited:" +
                                   std::to_wstring(reinterpret_cast<uintptr_t>(pipe)) + L":" +
                                   std::to_wstring(GetCurrentProcessId());
-    const int code = launch(path, endpoint.c_str(), sandboxed, pipe, nullptr);
+    const int code = launch(path, endpoint.c_str(), sandboxed, pipe, nullptr, input, output);
     CloseHandle(pipe);
     return code;
+}
+
+extern "C" int launch_inherited_ipc(const wchar_t *path, const wchar_t *name, const wchar_t *mode, bool sandboxed)
+{
+    return launch_inherited_ipc_with_pipes(path, name, mode, sandboxed, nullptr, nullptr);
+}
+
+extern "C" int launch_inherited_namespace(const wchar_t *path, const wchar_t *name, const wchar_t *mode,
+                                         bool sandboxed, uintptr_t input, uintptr_t output)
+{
+    HANDLE reader = nullptr, writer = nullptr;
+    if (!input || input == output ||
+        !DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(input), GetCurrentProcess(),
+                         &reader, FILE_GENERIC_READ, TRUE, 0) ||
+        !DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(output), GetCurrentProcess(),
+                         &writer, FILE_GENERIC_WRITE | FILE_READ_ATTRIBUTES, TRUE, 0))
+    {
+        if (reader)
+            CloseHandle(reader);
+        return 8;
+    }
+    const int code = launch_inherited_ipc_with_pipes(path, name, mode, sandboxed, reader, writer);
+    CloseHandle(reader);
+    CloseHandle(writer);
+    return code;
+}
+
+extern "C" uintptr_t take_namespace_pipe(uintptr_t value, DWORD parent, bool writing)
+{
+    HANDLE pipe = reinterpret_cast<HANDLE>(value), adopted = nullptr;
+    DWORD owner = 0, flags = 0, mode = 0;
+    if (!value || pipe == INVALID_HANDLE_VALUE || GetFileType(pipe) != FILE_TYPE_PIPE ||
+        !GetHandleInformation(pipe, &flags) || !(flags & HANDLE_FLAG_INHERIT) ||
+        !GetNamedPipeInfo(pipe, &mode, nullptr, nullptr, nullptr) ||
+        ((mode & PIPE_SERVER_END) != 0) == writing ||
+        !GetNamedPipeServerProcessId(pipe, &owner) || owner != parent || parent == GetCurrentProcessId() ||
+        !DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &adopted,
+                         writing ? FILE_GENERIC_WRITE : FILE_GENERIC_READ, FALSE, 0))
+        return 0;
+    CloseHandle(pipe);
+    std::printf("namespace_endpoint_owner=%lu writing=%d verified=true\n", owner, writing);
+    return reinterpret_cast<uintptr_t>(adopted);
+}
+
+extern "C" bool check_namespace_pipe_refusals(uintptr_t input, uintptr_t output, DWORD parent)
+{
+    HANDLE local = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), reinterpret_cast<HANDLE>(input), GetCurrentProcess(),
+                         &local, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return false;
+    DWORD wrong_parent = 1;
+    while (wrong_parent == parent || wrong_parent == GetCurrentProcessId())
+        ++wrong_parent;
+    const bool valid = !take_namespace_pipe(0, parent, false) &&
+                       !take_namespace_pipe(input, wrong_parent, false) &&
+                       !take_namespace_pipe(input, parent, true) &&
+                       !take_namespace_pipe(output, parent, false) &&
+                       !take_namespace_pipe(reinterpret_cast<uintptr_t>(local), parent, false);
+    CloseHandle(local);
+    std::printf("namespace_admission_refusals=5 verified=%d\n", valid);
+    return valid;
 }
 #endif
 

@@ -10,6 +10,16 @@ unsafe extern "C" {
         mode: *const u16,
         sandboxed: bool,
     ) -> i32;
+    fn launch_inherited_namespace(
+        path: *const u16,
+        name: *const u16,
+        mode: *const u16,
+        sandboxed: bool,
+        input: usize,
+        output: usize,
+    ) -> i32;
+    fn take_namespace_pipe(value: usize, parent: u32, writing: bool) -> usize;
+    fn check_namespace_pipe_refusals(input: usize, output: usize, parent: u32) -> bool;
     fn initialize_ipc_export(
         input: usize,
         output: usize,
@@ -42,13 +52,29 @@ pub fn run(args: &[String]) -> bool {
                 | "--namespace-sandbox"
                 | "--execute-control"
                 | "--execute-sandbox"
+                | "--namespace-provider-control"
+                | "--namespace-provider-sandbox"
+                | "--namespace-provider-missing-sandbox"
+                | "--namespace-provider-disconnect-sandbox"
+                | "--namespace-provider-silent-sandbox"
+                | "--namespace-provider-malformed-sandbox"
         )
     {
         let sandboxed = mode.ends_with("-sandbox");
         let execute = mode.starts_with("--execute-");
-        let namespace = mode.starts_with("--namespace-");
+        let provider = mode.strip_prefix("--namespace-provider-");
+        let namespace = mode.starts_with("--namespace-") && provider.is_none();
         let token_mode = if sandboxed { "sandbox" } else { "control" };
-        let mode = if execute {
+        let fault =
+            provider
+                .map(|value| value.split('-').next().unwrap())
+                .map(|value| match value {
+                    "control" | "sandbox" => "ok",
+                    other => other,
+                });
+        let mode = if let Some(fault) = fault {
+            format!("payload-graph-provider-{fault}-{token_mode}-notify")
+        } else if execute {
             format!("payload-graph-execute-{token_mode}")
         } else if namespace {
             format!("payload-graph-namespace-{token_mode}-notify")
@@ -81,6 +107,30 @@ pub fn run(args: &[String]) -> bool {
                 if sandboxed { "denied" } else { "replied" }
             )));
         }
+        if let Some(fault) = fault {
+            assert!(stderr.contains(&format!(
+                "startup_graph_namespace_provider={fault} sandboxed={sandboxed} verified=true"
+            )));
+            assert_eq!(stdout.matches("namespace_endpoint_owner=").count(), 2);
+            assert!(stdout.contains("namespace_admission_refusals=5 verified=1"));
+            let ids = |prefix: &str| {
+                stderr
+                    .lines()
+                    .filter_map(|line| line.strip_prefix(prefix))
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            let installed = ids("startup_graph_namespace_installed=");
+            let issued = ids("startup_graph_namespace_issued=");
+            if fault == "ok" {
+                assert_eq!(installed.len(), 1);
+                assert_eq!(installed, issued);
+            } else {
+                assert!(installed.is_empty());
+                assert!(issued.is_empty());
+                assert!(stderr.contains("namespace_provider_retired=true"));
+            }
+        }
         assert!(stderr.contains(&format!(
             "startup_graph_child=ScriptEventLoop sandboxed={sandboxed} prefs_bytes=262144 verified=true"
         )));
@@ -108,7 +158,9 @@ pub fn run(args: &[String]) -> bool {
     ) {
         return false;
     }
-    assert_eq!(args.len(), 7);
+    assert!(matches!(args.len(), 7 | 9));
+    let provider = args[5].strip_prefix("brokered-provider-");
+    assert_eq!(args.len(), if provider.is_some() { 9 } else { 7 });
     let sandboxed = args[0] == "--sandbox-child";
     let parent = args[1].parse().unwrap();
     let marker = wide(&args[2]);
@@ -116,7 +168,14 @@ pub fn run(args: &[String]) -> bool {
     let output = args[4].parse().unwrap();
     assert!(matches!(
         args[5].as_str(),
-        "brokered-startup" | "brokered-namespace" | "brokered-execute"
+        "brokered-startup"
+            | "brokered-namespace"
+            | "brokered-execute"
+            | "brokered-provider-ok"
+            | "brokered-provider-missing"
+            | "brokered-provider-disconnect"
+            | "brokered-provider-silent"
+            | "brokered-provider-malformed"
     ));
     // SAFETY: the launcher supplied these retained control handles and marker path.
     unsafe {
@@ -157,6 +216,9 @@ pub fn run(args: &[String]) -> bool {
         delivered.join().unwrap();
         eprintln!("startup_graph_execution=completed");
     } else {
+        if let Some(fault) = provider {
+            check_namespace_provider(args, info, fault, sandboxed);
+        }
         if args[5] == "brokered-namespace" {
             use servo_base::generic_channel::{self, SendError};
             use servo_base::id::{PipelineNamespaceRequest, ScriptNamespaceSource};
@@ -205,13 +267,163 @@ pub fn run(args: &[String]) -> bool {
     true
 }
 
+fn check_namespace_provider(
+    args: &[String],
+    info: &servo_constellation::NewScriptEventLoopProcessInfo,
+    fault: &str,
+    sandboxed: bool,
+) {
+    use servo_base::id::{
+        PIPELINE_NAMESPACE, PipelineId, PipelineNamespace, ScriptNamespaceSource,
+    };
+    use std::fs::File;
+    use std::os::windows::io::FromRawHandle;
+
+    assert!(matches!(
+        info.initial_script_state.namespace_source,
+        ScriptNamespaceSource::Broker
+    ));
+    // SAFETY: refusal checks retain both launch-supplied pipe ends for their later adoption.
+    assert!(unsafe {
+        check_namespace_pipe_refusals(
+            args[7].parse().unwrap(),
+            args[8].parse().unwrap(),
+            args[1].parse().unwrap(),
+        )
+    });
+    let adopt = |value: &str, writing| {
+        // SAFETY: only the launcher's two inherited, parent-owned pipe ends are adopted.
+        let handle = unsafe {
+            take_namespace_pipe(value.parse().unwrap(), args[1].parse().unwrap(), writing)
+        };
+        assert_ne!(handle, 0);
+        // SAFETY: successful adoption transfers one non-inheritable handle with the requested access.
+        unsafe { File::from_raw_handle(handle as _) }
+    };
+    let input = adopt(&args[7], false);
+    let output = adopt(&args[8], true);
+    let missing = fault == "missing";
+    if missing {
+        drop((input, output));
+        assert_eq!(
+            info.initial_script_state
+                .namespace_source
+                .configure()
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::NotConnected
+        );
+    } else {
+        PipelineNamespace::set_installer_broker(super::provider(output, input)).unwrap();
+        info.initial_script_state
+            .namespace_source
+            .configure()
+            .unwrap();
+    }
+    let fault = fault.to_owned();
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        assert!(PIPELINE_NAMESPACE.with(|slot| slot.get().is_none()));
+        let result = PipelineNamespace::try_auto_install();
+        if fault == "ok" {
+            result.unwrap();
+            eprintln!(
+                "startup_graph_namespace_installed={}",
+                PipelineId::new().namespace_id.0
+            );
+        } else {
+            let expected = match fault.as_str() {
+                "missing" => std::io::ErrorKind::NotConnected,
+                "disconnect" => std::io::ErrorKind::BrokenPipe,
+                "silent" => std::io::ErrorKind::TimedOut,
+                "malformed" => std::io::ErrorKind::InvalidData,
+                _ => unreachable!(),
+            };
+            assert_eq!(result.unwrap_err().kind(), expected);
+            assert!(PIPELINE_NAMESPACE.with(|slot| slot.get().is_none()));
+            assert_eq!(
+                PipelineNamespace::try_auto_install().unwrap_err().kind(),
+                std::io::ErrorKind::NotConnected
+            );
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            eprintln!("namespace_provider_retired=true reason={expected:?}");
+        }
+        eprintln!("startup_graph_namespace_provider={fault} sandboxed={sandboxed} verified=true");
+    })
+    .join()
+    .unwrap();
+}
+
 pub fn forward(token: String, mode: &str) {
     use ipc_channel::ipc::{self, IpcOneShotServer, IpcSender};
     use std::time::Duration;
     let sandboxed = mode.contains("-sandbox");
     let (sender, receiver) = ipc::channel::<Content>().unwrap();
     IpcSender::connect(token).unwrap().send(sender).unwrap();
-    let content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
+    let mut content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
+    let provider = mode
+        .strip_prefix("payload-graph-provider-")
+        .map(|value| value.split('-').next().unwrap());
+    let namespace = provider.map(|fault| {
+        use super::{
+            ALLOCATE, FRAME, OK, RECEIVE, REPLY_PORT, REQUEST_PORT, frame, wait_for_frame,
+        };
+        use servo_base::id::ScriptNamespaceSource;
+        use std::io::{Read, Write};
+
+        servo::opts::initialize_options(content.opts());
+        let Content::ScriptEventLoop(info) = &mut content else {
+            panic!("Expected script graph")
+        };
+        let ScriptNamespaceSource::Constellation(requests) = std::mem::replace(
+            &mut info.initial_script_state.namespace_source,
+            ScriptNamespaceSource::Broker,
+        ) else {
+            panic!("Expected the browser namespace allocator")
+        };
+        let (mut input, tx) = std::io::pipe().unwrap();
+        let (rx, mut output) = std::io::pipe().unwrap();
+        let fault = fault.to_owned();
+        let thread = std::thread::spawn(move || {
+            if fault == "missing" {
+                return;
+            }
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut command = [0; FRAME];
+            wait_for_frame(&input, deadline).unwrap();
+            input.read_exact(&mut command).unwrap();
+            assert_eq!(command, frame(ALLOCATE, REQUEST_PORT, &[]));
+            match fault.as_str() {
+                "disconnect" => return,
+                "silent" => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    return;
+                }
+                "malformed" => {
+                    output.write_all(&frame(OK, REQUEST_PORT, &[1])).unwrap();
+                    return;
+                }
+                "ok" => (),
+                _ => unreachable!(),
+            }
+            let (reply, ids) = servo_base::generic_channel::channel().unwrap();
+            requests
+                .send(servo_base::id::PipelineNamespaceRequest(reply))
+                .unwrap();
+            output.write_all(&frame(OK, REQUEST_PORT, &[])).unwrap();
+            wait_for_frame(&input, deadline).unwrap();
+            input.read_exact(&mut command).unwrap();
+            assert_eq!(command, frame(RECEIVE, REPLY_PORT, &[]));
+            let id = ids
+                .try_recv_timeout(Duration::from_secs(1))
+                .unwrap_or_else(|_| panic!("No namespace reply from the browser"));
+            output
+                .write_all(&frame(OK, REPLY_PORT, &id.0.to_le_bytes()))
+                .unwrap();
+            eprintln!("startup_graph_namespace_issued={}", id.0);
+        });
+        (rx, tx, thread)
+    });
     let marker = std::env::var("OCTANE_GRAPH_MARKER").unwrap();
     let marker = wide(&marker);
     let (server, name) = IpcOneShotServer::<IpcSender<Delivery>>::new().unwrap();
@@ -229,16 +441,36 @@ pub fn forward(token: String, mode: &str) {
         done.send(()).unwrap();
     });
     let name = wide(&name);
-    let mode = wide(if mode.starts_with("payload-graph-execute-") {
-        "brokered-execute"
+    let mode = wide(&if let Some(fault) = provider {
+        format!("brokered-provider-{fault}")
+    } else if mode.starts_with("payload-graph-execute-") {
+        "brokered-execute".into()
     } else if mode.starts_with("payload-graph-namespace-") {
-        "brokered-namespace"
+        "brokered-namespace".into()
     } else {
-        "brokered-startup"
+        "brokered-startup".into()
     });
     // SAFETY: all borrowed UTF-16 buffers outlive the launcher's bounded wait and cleanup.
-    let code =
-        unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) };
+    let code = if let Some((input, output, thread)) = namespace {
+        use std::os::windows::io::AsRawHandle;
+        // SAFETY: these pipe ends remain owned here until the bounded child launch has completed.
+        let code = unsafe {
+            launch_inherited_namespace(
+                marker.as_ptr(),
+                name.as_ptr(),
+                mode.as_ptr(),
+                sandboxed,
+                input.as_raw_handle() as usize,
+                output.as_raw_handle() as usize,
+            )
+        };
+        drop((input, output));
+        thread.join().unwrap();
+        code
+    } else {
+        // SAFETY: all borrowed buffers outlive the launcher's bounded wait and cleanup.
+        unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) }
+    };
     assert_eq!(code, 0, "startup graph child sandboxed={sandboxed}");
     completed.recv_timeout(Duration::from_secs(1)).unwrap();
     transfer.join().unwrap();
