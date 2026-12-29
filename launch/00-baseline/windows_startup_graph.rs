@@ -34,13 +34,26 @@ fn wide(value: &str) -> Vec<u16> {
 
 pub fn run(args: &[String]) -> bool {
     if let [mode] = args
-        && matches!(mode.as_str(), "--graph-control" | "--graph-sandbox")
+        && matches!(
+            mode.as_str(),
+            "--graph-control"
+                | "--graph-sandbox"
+                | "--namespace-control"
+                | "--namespace-sandbox"
+                | "--execute-control"
+                | "--execute-sandbox"
+        )
     {
-        let sandboxed = mode == "--graph-sandbox";
-        let mode = if sandboxed {
-            "payload-graph-sandbox-notify"
+        let sandboxed = mode.ends_with("-sandbox");
+        let execute = mode.starts_with("--execute-");
+        let namespace = mode.starts_with("--namespace-");
+        let token_mode = if sandboxed { "sandbox" } else { "control" };
+        let mode = if execute {
+            format!("payload-graph-execute-{token_mode}")
+        } else if namespace {
+            format!("payload-graph-namespace-{token_mode}-notify")
         } else {
-            "payload-graph-control-notify"
+            format!("payload-graph-{token_mode}-notify")
         };
         // Captured pipes stay open until the proxy finishes after the root exits.
         let output = std::process::Command::new(std::env::current_exe().unwrap())
@@ -54,7 +67,20 @@ pub fn run(args: &[String]) -> bool {
         eprint!("{stderr}");
         assert!(output.status.success());
         assert!(!stderr.contains("panicked at"));
-        assert_eq!(stderr.matches("embedder notified").count(), 1);
+        assert_eq!(
+            stderr.matches("embedder notified").count(),
+            usize::from(!execute)
+        );
+        if execute {
+            assert!(stderr.contains("result:40"));
+            assert!(stderr.contains("startup_graph_execution=completed"));
+        }
+        if namespace {
+            assert!(stderr.contains(&format!(
+                "startup_graph_namespace={} sandboxed={sandboxed}",
+                if sandboxed { "denied" } else { "replied" }
+            )));
+        }
         assert!(stderr.contains(&format!(
             "startup_graph_child=ScriptEventLoop sandboxed={sandboxed} prefs_bytes=262144 verified=true"
         )));
@@ -88,7 +114,10 @@ pub fn run(args: &[String]) -> bool {
     let marker = wide(&args[2]);
     let input = args[3].parse().unwrap();
     let output = args[4].parse().unwrap();
-    assert_eq!(args[5], "brokered-startup");
+    assert!(matches!(
+        args[5].as_str(),
+        "brokered-startup" | "brokered-namespace" | "brokered-execute"
+    ));
     // SAFETY: the launcher supplied these retained control handles and marker path.
     unsafe {
         assert_eq!(
@@ -115,12 +144,59 @@ pub fn run(args: &[String]) -> bool {
     assert_eq!(preference.len(), 256 * 1024);
     assert!(preference.bytes().all(|value| value == b'x'));
     complete.send(()).unwrap();
-    servo_constellation::FromScriptLogger::report_startup_failure(
-        &info.initial_script_state.script_to_constellation_sender,
-        info.initial_script_state.id,
-        super::PAYLOAD_INSPECTED.into(),
-    );
-    drop(content);
+    if args[5] == "brokered-execute" {
+        eprintln!("startup_graph_execution=starting sandboxed={sandboxed}");
+        let (server, token) =
+            ipc_channel::ipc::IpcOneShotServer::<ipc_channel::ipc::IpcSender<Content>>::new()
+                .unwrap();
+        let delivered = std::thread::spawn(move || {
+            let (_, sender) = server.accept().unwrap();
+            sender.send(content).unwrap();
+        });
+        servo::try_run_content_process(token, Default::default()).unwrap();
+        delivered.join().unwrap();
+        eprintln!("startup_graph_execution=completed");
+    } else {
+        if args[5] == "brokered-namespace" {
+            use servo_base::generic_channel::{self, SendError};
+            use servo_base::id::{PipelineNamespaceRequest, ScriptNamespaceSource};
+
+            servo::opts::initialize_options(content.opts());
+            let ScriptNamespaceSource::Constellation(sender) =
+                &info.initial_script_state.namespace_source
+            else {
+                panic!("Expected the engine namespace request channel");
+            };
+            let (reply, receiver) = generic_channel::channel().unwrap();
+            let result = sender.send(PipelineNamespaceRequest(reply));
+            if sandboxed {
+                // The proxy broker covers bootstrap only, so runtime exports must fail closed.
+                let error = result.expect_err("Unbrokered namespace export succeeded");
+                // GenericSender retains this HRESULT only in the serialization error text.
+                assert!(
+                    matches!(&error, SendError::SerializationError(detail)
+                        if detail.contains("os error -2147024891")),
+                    "Unexpected namespace rejection {error:?}"
+                );
+                eprintln!("startup_graph_namespace_error={error:?}");
+            } else {
+                result.unwrap();
+                receiver
+                    .try_recv_timeout(std::time::Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("No namespace reply from the browser"));
+            }
+            eprintln!(
+                "startup_graph_namespace={} sandboxed={sandboxed}",
+                if sandboxed { "denied" } else { "replied" }
+            );
+        }
+        servo_constellation::FromScriptLogger::report_startup_failure(
+            &info.initial_script_state.script_to_constellation_sender,
+            info.initial_script_state.id,
+            super::PAYLOAD_INSPECTED.into(),
+        );
+        drop(content);
+    }
     // SAFETY: finish checks the existing bounded broker exchange before closing its handles.
     assert!(unsafe { finish_ipc_export(sandboxed) });
     eprintln!(
@@ -129,9 +205,10 @@ pub fn run(args: &[String]) -> bool {
     true
 }
 
-pub fn forward(token: String, sandboxed: bool) {
+pub fn forward(token: String, mode: &str) {
     use ipc_channel::ipc::{self, IpcOneShotServer, IpcSender};
     use std::time::Duration;
+    let sandboxed = mode.contains("-sandbox");
     let (sender, receiver) = ipc::channel::<Content>().unwrap();
     IpcSender::connect(token).unwrap().send(sender).unwrap();
     let content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
@@ -152,7 +229,13 @@ pub fn forward(token: String, sandboxed: bool) {
         done.send(()).unwrap();
     });
     let name = wide(&name);
-    let mode = wide("brokered-startup");
+    let mode = wide(if mode.starts_with("payload-graph-execute-") {
+        "brokered-execute"
+    } else if mode.starts_with("payload-graph-namespace-") {
+        "brokered-namespace"
+    } else {
+        "brokered-startup"
+    });
     // SAFETY: all borrowed UTF-16 buffers outlive the launcher's bounded wait and cleanup.
     let code =
         unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) };
