@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
-use ipc_channel::ipc::{self, IpcSender};
+use ipc_channel::ipc::{self, IpcReceiverSet, IpcSelectionResult, IpcSender};
 use servo::{
     RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
     WebViewDelegate,
@@ -22,9 +22,9 @@ use servo_base::generic_channel::{self, ReceiveError, TryReceiveError};
 use servo_base::id::{PipelineNamespace, PipelineNamespaceRequest};
 use servo_constellation::{BrokerRequests, EventLoop, FromScriptLogger, UnprivilegedContent};
 use url::Url;
-use windows_frame::{frame, FRAME, OK};
+use windows_frame::{FRAME, OK, frame};
 use windows_namespace_pipe::{
-    provider, wait_for_frame, ALLOCATE, RECEIVE, REPLY_PORT, REQUEST_PORT,
+    ALLOCATE, RECEIVE, REPLY_PORT, REQUEST_PORT, provider, wait_for_frame,
 };
 
 const ISOLATION: &str = "isolation-notify";
@@ -390,14 +390,29 @@ fn main() {
                 "payload-stall-notify" | "payload-drop-notify" | "payload-inspect-notify"
             ) {
                 let (sender, receiver) = ipc::channel::<UnprivilegedContent>().unwrap();
-                IpcSender::connect(token.clone())
-                    .unwrap()
-                    .send(sender)
-                    .unwrap();
-                eprintln!("bootstrap sender delivered");
+                let bootstrap = IpcSender::connect(token.clone()).unwrap();
                 if mode == "payload-inspect-notify" {
+                    let mut receivers = IpcReceiverSet::new().unwrap();
+                    let expected = receivers.add(receiver).unwrap();
                     let before = process_handle_count();
-                    let content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
+                    bootstrap.send(sender).unwrap();
+                    eprintln!("bootstrap sender delivered");
+                    let mut payload = None;
+                    for event in receivers
+                        .try_select_timeout(Duration::from_secs(5))
+                        .unwrap()
+                    {
+                        match event {
+                            IpcSelectionResult::MessageReceived(id, message) => {
+                                assert_eq!(id, expected);
+                                assert!(payload.replace(message).is_none());
+                            }
+                            IpcSelectionResult::ChannelClosed(id) => assert_eq!(id, expected),
+                        }
+                    }
+                    let raw = process_handle_count();
+                    assert!(raw > before);
+                    let content = payload.unwrap().to::<UnprivilegedContent>().unwrap();
                     let UnprivilegedContent::ScriptEventLoop(info) = &content else {
                         panic!("expected the script startup graph");
                     };
@@ -419,10 +434,12 @@ fn main() {
                     let dropped = process_handle_count();
                     assert!(dropped < received);
                     eprintln!(
-                        "payload_graph=ScriptEventLoop handles_before={before} handles_received={received} handles_dropped={dropped} prefs_bytes={prefs_bytes} verified=true"
+                        "payload_graph=ScriptEventLoop handles_before={before} handles_raw={raw} handles_received={received} handles_dropped={dropped} prefs_bytes={prefs_bytes} verified=true"
                     );
                     return;
                 }
+                bootstrap.send(sender).unwrap();
+                eprintln!("bootstrap sender delivered");
                 if mode == "payload-stall-notify" {
                     std::thread::sleep(Duration::from_secs(45));
                     panic!("receiver watchdog");
