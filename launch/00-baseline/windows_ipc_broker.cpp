@@ -171,15 +171,17 @@ static DWORD adopt_mapping(HANDLE candidate, HANDLE &adopted)
     return valid ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 
-extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline)
+extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required)
 {
-    // shortcut: one pipe endpoint or 14-byte mapping view, add length framing and cancellation cleanup before production use.
+    // shortcut: one or four handles and a 14-byte mapping view, add framing and cancellation cleanup before production use.
+    if (required != 1 && required != 4)
+        return false;
     DWORD ready = 0;
     if (!read_until(input, &ready, sizeof(ready), deadline) || ready != completed)
         return false;
     uintptr_t sequence = 1;
     unsigned accepted = 0, rejected = 0;
-    for (unsigned count = 0; count < 14; ++count)
+    for (unsigned count = 0; count < required + 13; ++count)
     {
         Offer offer{};
         if (!read_until(input, &offer, sizeof(offer), deadline))
@@ -194,12 +196,12 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                 response.error = ERROR_INVALID_PARAMETER;
             else if (!offer.operation)
             {
-                if (offer.source || accepted != 1 || rejected != 12)
+                if (offer.source || accepted != required || rejected != 12)
                     return false;
-                std::printf("broker_exports_verified=1 rejected=%u child=%lu\n", rejected, GetProcessId(child));
+                std::printf("broker_exports_verified=%u rejected=%u child=%lu\n", accepted, rejected, GetProcessId(child));
                 return write_value(output, &response, sizeof(response));
             }
-            else if (accepted || !offer.source || reinterpret_cast<HANDLE>(offer.source) == INVALID_HANDLE_VALUE)
+            else if (accepted >= required || !offer.source || reinterpret_cast<HANDLE>(offer.source) == INVALID_HANDLE_VALUE)
                 response.error = ERROR_INVALID_HANDLE;
             else
             {

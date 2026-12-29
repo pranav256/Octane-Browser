@@ -118,6 +118,7 @@ fn invalid_handle(error: &std::io::Error) -> bool {
 #[cfg(inherited_bootstrap)]
 fn inherited_child(args: &[OsString]) -> u8 {
     let mode = args[5].to_str().unwrap();
+    let combined = mode == "brokered-combined";
     let endpoint = args[6].to_str().unwrap();
     if matches!(mode, "inherited-event" | "inherited-server") {
         assert!(invalid_handle(
@@ -158,13 +159,13 @@ fn inherited_child(args: &[OsString]) -> u8 {
             assert!(check_ipc_export_refusals());
         }
     }
-    let bytes = if mode.ends_with("-fragment") {
+    let bytes = if mode.ends_with("-fragment") || combined {
         262_529
     } else {
         16
     };
     let (reply, receiver) = ipc::channel::<u8>().unwrap();
-    let (origin, incoming) = if mode.ends_with("-receiver") {
+    let (origin, incoming) = if mode.ends_with("-receiver") || combined {
         let (sender, receiver) = ipc::channel::<u8>().unwrap();
         (Some(sender), Some(receiver))
     } else {
@@ -172,8 +173,8 @@ fn inherited_child(args: &[OsString]) -> u8 {
     };
     let message = (
         vec![71; bytes],
-        mode.ends_with("-sender").then_some(reply),
-        mode.ends_with("-memory")
+        (mode.ends_with("-sender") || combined).then_some(reply),
+        (mode.ends_with("-memory") || combined)
             .then(|| IpcSharedMemory::from_bytes(b"parent mapping")),
         incoming,
     );
@@ -185,7 +186,7 @@ fn inherited_child(args: &[OsString]) -> u8 {
         }
         Err(error) => panic!("inherited bootstrap {mode}: {error:?}"),
     }
-    if mode.ends_with("-sender") {
+    if mode.ends_with("-sender") || combined {
         assert_eq!(
             receiver.try_recv_timeout(Duration::from_secs(1)).unwrap(),
             42
@@ -211,6 +212,7 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
             "brokered-memory",
             "brokered-receiver",
             "brokered-fragment",
+            "brokered-combined",
         ]
     } else {
         &[
@@ -223,25 +225,25 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
         ]
     };
     for &mode in cases {
+        let combined = mode == "brokered-combined";
         for sandboxed in [false, true] {
             let (server, name) = IpcOneShotServer::<Bootstrap>::new().unwrap();
             let (notify, reported) = std::sync::mpsc::channel();
             // This short-lived test process bounds children and never joins a refused accept.
             std::thread::spawn(move || {
                 if let Ok((_, (data, reply, memory, incoming))) = server.accept() {
-                    let bytes = if mode.ends_with("-fragment") {
+                    let bytes = if mode.ends_with("-fragment") || combined {
                         262_529
                     } else {
                         16
                     };
                     let verified = data == vec![71; bytes]
                         && memory.as_deref()
-                            == mode
-                                .ends_with("-memory")
+                            == (mode.ends_with("-memory") || combined)
                                 .then_some(b"parent mapping".as_slice())
-                        && reply.is_some() == mode.ends_with("-sender")
+                        && reply.is_some() == (mode.ends_with("-sender") || combined)
                         && reply.is_none_or(|sender| sender.send(42).is_ok())
-                        && incoming.is_some() == mode.ends_with("-receiver")
+                        && incoming.is_some() == (mode.ends_with("-receiver") || combined)
                         && incoming.is_none_or(|receiver| {
                             matches!(receiver.try_recv_timeout(Duration::from_secs(1)), Ok(42))
                         });

@@ -270,7 +270,7 @@ extern "C" bool receive_endpoints(uintptr_t pipe, uintptr_t *rx, uintptr_t *tx)
 extern "C" bool verify_child_endpoints(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline);
 #endif
 #ifdef BROKERED_IPC_PROBE
-extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline);
+extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required);
 extern "C" void remember_inherited_ipc(HANDLE pipe);
 #endif
 
@@ -360,7 +360,8 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
 #endif
 #ifdef BROKERED_IPC_PROBE
         if (resumed && std::wcsncmp(endpoint, L"brokered-", 9) == 0 &&
-            !verify_ipc_export(child.hProcess, reply, output, deadline))
+            !verify_ipc_export(child.hProcess, reply, output, deadline,
+                               std::wcsncmp(endpoint, L"brokered-combined ", 18) == 0 ? 4u : 1u))
             resumed = false;
 #endif
         DWORD total = 0;
