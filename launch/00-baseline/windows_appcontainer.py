@@ -20,6 +20,8 @@ Use --startup-failure with all six --startup libraries followed by servo_constel
 servo_constellation_traits and native library directories to test failure reporting.
 Use --script-control with the same libraries plus script_traits before native
 directories for live preference updates and script exit over the transferred pipes.
+Use --live-engine with the four --engine libraries, then servo_base, servo_config,
+postcard and crossbeam_channel for parent-owned title callbacks and native link activation.
 Use --content-channel <ipc_channel.rlib> <servo_constellation.rlib> [native-lib-dir ...]
 to isolate creation of Servo's initial typed channel, without starting a renderer.
 Use --engine <servo.rlib> <dpi.rlib> <url.rlib> <rustls.rlib> [native-lib-dir ...]
@@ -49,21 +51,24 @@ def run(*args: str | Path, timeout: int = 60) -> str:
 
 def main() -> int:
     source = Path(__file__).resolve()
-    engine = sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
+    live = sys.argv[1] == "--live-engine"
+    engine = live or sys.argv[1] in ("--engine", "--paint", "--paint-ack", "--preferences", "--bootstrap")
     process_wait = sys.argv[1] == "--process-wait"
     control = sys.argv[1] == "--script-control"
     failure = control or sys.argv[1] == "--startup-failure"
     startup = failure or sys.argv[1] == "--startup"
-    transfer = startup or sys.argv[1] == "--endpoints"
-    channels = process_wait or transfer or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels")
+    transfer = live or startup or sys.argv[1] == "--endpoints"
+    channels = not live and (process_wait or transfer or sys.argv[1] in ("--channels", "--relay", "--provider", "--silent", "--typed-channels"))
     preferences = sys.argv[1] == "--preferences"
     if engine:
-        probe = source.with_name("windows_preferences.rs") if preferences else source.with_suffix(".rs")
+        probe = source.with_name("windows_live_engine.rs") if live else source.with_name("windows_preferences.rs") if preferences else source.with_suffix(".rs")
         deps = Path(sys.argv[2]).resolve(strict=True).parent
         dependencies = ["--cfg", "servo_engine", "-L", f"dependency={deps}", "-C", "link-arg=/DEBUG:NONE"]
         libraries = ("servo", "dpi", "url", "rustls")
         if preferences:
             libraries += ("servo_config", "postcard")
+        if live:
+            libraries += ("servo_base", "servo_config", "postcard", "crossbeam_channel")
         for index, name in enumerate(libraries, start=2):
             lib = Path(sys.argv[index]).resolve(strict=True)
             if lib.parent != deps or not lib.match(f"lib{name}-*.rlib"):
@@ -143,8 +148,8 @@ def main() -> int:
             "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180 if engine or failure else 60)
         print("binary_sha256=" + hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
         # Grant read/execute only on disposable runtime copies, never the build or marker.
-        if engine:
-            for dll in deps.parent.glob("*.dll"):
+        if engine and (dlls := list(deps.parent.glob("*.dll"))):
+            for dll in dlls:
                 shutil.copyfile(dll, root / dll.name)
             run("icacls.exe", root / "*.dll", "/grant:r", "*S-1-15-2-1:(RX)")
         run("icacls.exe", exe, "/grant:r", "*S-1-15-2-1:(RX)")
