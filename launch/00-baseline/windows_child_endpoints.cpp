@@ -168,8 +168,9 @@ static int child(int argc, wchar_t **argv)
                  offer(1, event, Rejection::Type) &&
                  offer(1, reinterpret_cast<HANDLE>(writer), Rejection::Owner) &&
                  offer(1, server, Rejection::Direction) && offer(1, client, Rejection::None);
-    CloseHandle(client);
-    valid = valid && offer(1, client, Rejection::Duplicate) && offer(2, client, Rejection::Handle);
+    valid = CloseHandle(client) && valid;
+    // A closed handle value can be reused before the next request.
+    valid = valid && offer(1, client, Rejection::Duplicate) && offer(2, nullptr, Rejection::Handle);
     DWORD message = 0;
     valid = valid && read_until(server, &message, sizeof(message), deadline) == Exchange::Complete &&
             message == completed + 1;
