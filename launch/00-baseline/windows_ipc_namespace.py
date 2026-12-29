@@ -2,6 +2,7 @@
 
 Pass the ipc-channel rlib, its exact source directory, the matching
 servo_constellation rlib and native library directories from the same Servo build.
+Prefix the arguments with --inherited to test an inherited parent pipe endpoint.
 """
 
 import csv
@@ -18,6 +19,9 @@ from windows_appcontainer import run
 
 
 def main() -> int:
+    inherited = sys.argv[1:2] == ["--inherited"]
+    if inherited:
+        del sys.argv[1]
     ipc, source, constellation = (Path(value).resolve(strict=True) for value in sys.argv[1:4])
     manifest = tomllib.loads((source / "Cargo.toml").read_text(encoding="utf-8"))
     if manifest["package"]["name"] != "ipc-channel" or manifest["package"]["version"] != "0.23.2":
@@ -60,7 +64,24 @@ def main() -> int:
         old, new = old.encode(), new.encode()
         if original.count(old) != 1:
             raise ValueError("Expected exactly the pinned Windows pipe namespace")
-        backend.write_bytes(original.replace(old, new))
+        modified = original.replace(old, new)
+        if inherited:
+            newline = b"\r\n" if b"\r\n" in original else b"\n"
+            entry = b"    pub fn connect(name: String) -> Result<OsIpcSender, WinError> {" + newline
+            hook = '''
+        // Test-only adoption of one identity-checked inherited endpoint.
+        if let Some(value) = name.strip_prefix("octane-inherited:") {
+            let (handle, parent) = value.split_once(':').unwrap_or(("", ""));
+            extern "C" { fn take_inherited_ipc(handle: usize, parent: u32) -> usize; }
+            let handle = unsafe { take_inherited_ipc(handle.parse().unwrap_or(0), parent.parse().unwrap_or(0)) };
+            if handle == 0 { return Err(WinError::from_thread()); }
+            return Ok(Self::from_handle(WinHandle::new(HANDLE(handle as _))));
+        }
+'''
+            if modified.count(entry) != 1:
+                raise ValueError("Expected exactly one pinned sender connect entry")
+            modified = modified.replace(entry, entry + hook.replace("\n", newline.decode()).encode())
+        backend.write_bytes(modified)
         print("backend_original_sha256=" + hashlib.sha256(original).hexdigest(), flush=True)
         print("backend_local_sha256=" + hashlib.sha256(backend.read_bytes()).hexdigest(), flush=True)
         local = root / "libipc_channel_local.rlib"
@@ -70,14 +91,19 @@ def main() -> int:
                   *dependencies, "-C", "metadata=octane_local_namespace", "-o", local), flush=True)
         obj = root / "launcher.obj"
         run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
+            *(["/DINHERITED_IPC_PROBE"] if inherited else []),
             "/c", launcher, f"/Fo{obj}")
         marker = root / "private.txt"
         marker.write_text("private namespace fixture", encoding="utf-8")
         run("icacls.exe", marker, "/grant:r", f"*{owner}:(F)", "/inheritance:r")
         native = [arg for value in sys.argv[4:] for arg in ("-L", f"native={Path(value).resolve(strict=True)}")]
-        for mode, library in (("global", ipc), ("local", local)):
+        modes = [("global", ipc), ("local", local)]
+        if inherited:
+            modes.append(("inherited", local))
+        for mode, library in modes:
             exe = root / (mode + ".exe")
             run("rustc", "--edition=2024", "-Dwarnings", fixture, "-L", f"dependency={deps}",
+                *(["--cfg", "inherited_bootstrap"] if inherited else []),
                 "--extern", f"ipc_channel={library}", "--extern", f"servo_constellation={constellation}",
                 *native, "-C", "linker=lld-link.exe", "-C", "link-arg=/DEBUG:NONE",
                 "-C", f"link-arg={obj}", "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180)

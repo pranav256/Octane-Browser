@@ -10,6 +10,13 @@ use ipc_channel::ipc::{self, IpcOneShotServer, IpcSender, IpcSharedMemory};
 unsafe extern "C" {
     fn check_child(parent: u32, path: *const u16, pipe: usize, reply: usize) -> i32;
     fn launch_child(path: *const u16, endpoint: *const u16, sandboxed: bool) -> i32;
+    #[cfg(inherited_bootstrap)]
+    fn launch_inherited_ipc(
+        path: *const u16,
+        name: *const u16,
+        mode: *const u16,
+        sandboxed: bool,
+    ) -> i32;
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -49,6 +56,10 @@ fn child(args: &[OsString]) -> u8 {
         "ipc_namespace={} process_local=true content_channel=true sender=true shared_memory=true fragmented_bytes={BYTES}",
         args[5].to_str().unwrap()
     );
+    #[cfg(inherited_bootstrap)]
+    if args[5].to_str().unwrap().starts_with("inherited-") {
+        return inherited_child(args);
+    }
     let bootstrap = match IpcSender::<IpcSender<u8>>::connect(args[6].to_str().unwrap().to_owned())
     {
         Ok(sender) => sender,
@@ -83,12 +94,145 @@ fn denied(error: &std::io::Error) -> bool {
     matches!(error.raw_os_error(), Some(5) | Some(-2147024891))
 }
 
+#[cfg(inherited_bootstrap)]
+type Bootstrap = (Vec<u8>, Option<IpcSender<u8>>, Option<IpcSharedMemory>);
+
+#[cfg(inherited_bootstrap)]
+fn invalid_handle(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(6) | Some(-2147024890))
+}
+
+#[cfg(inherited_bootstrap)]
+fn inherited_child(args: &[OsString]) -> u8 {
+    let mode = args[5].to_str().unwrap();
+    let endpoint = args[6].to_str().unwrap();
+    if matches!(mode, "inherited-event" | "inherited-server") {
+        assert!(invalid_handle(
+            &IpcSender::<Bootstrap>::connect(endpoint.to_owned()).unwrap_err()
+        ));
+        println!("inherited_endpoint=wrong_type_rejected case={mode}");
+        return 40;
+    }
+    let parent: u32 = args[1].to_str().unwrap().parse().unwrap();
+    for handle in [0, usize::MAX] {
+        assert!(invalid_handle(
+            &IpcSender::<Bootstrap>::connect(format!("octane-inherited:{handle}:{parent}"))
+                .unwrap_err()
+        ));
+    }
+    for malformed in ["octane-inherited:broken", "octane-inherited:overflow:0"] {
+        assert!(invalid_handle(
+            &IpcSender::<Bootstrap>::connect(malformed.to_owned()).unwrap_err()
+        ));
+    }
+    let handle = endpoint.split(':').nth(1).unwrap();
+    assert!(denied(
+        &IpcSender::<Bootstrap>::connect(format!("octane-inherited:{handle}:{}", parent + 1))
+            .unwrap_err()
+    ));
+    let bootstrap = IpcSender::<Bootstrap>::connect(endpoint.to_owned()).unwrap();
+    assert!(invalid_handle(
+        &IpcSender::<Bootstrap>::connect(endpoint.to_owned()).unwrap_err()
+    ));
+    println!("inherited_endpoint_rejections=6 case={mode}");
+    let bytes = if mode == "inherited-fragment" {
+        262_529
+    } else {
+        16
+    };
+    let (reply, receiver) = ipc::channel::<u8>().unwrap();
+    let message = (
+        vec![71; bytes],
+        (mode == "inherited-sender").then_some(reply),
+        (mode == "inherited-memory").then(|| IpcSharedMemory::from_bytes(b"parent mapping")),
+    );
+    match bootstrap.send(message) {
+        Ok(()) => (),
+        Err(IpcError::Io(error)) if denied(&error) => {
+            println!("parent_bootstrap=transfer_denied case={mode} error={error:?}");
+            return 38;
+        }
+        Err(error) => panic!("inherited bootstrap {mode}: {error:?}"),
+    }
+    if mode == "inherited-sender" {
+        assert_eq!(
+            receiver.try_recv_timeout(Duration::from_secs(1)).unwrap(),
+            42
+        );
+    }
+    println!("parent_bootstrap=sent case={mode} bytes={bytes}");
+    0
+}
+
+#[cfg(inherited_bootstrap)]
+fn inherited_parent(marker: &[u16]) {
+    for mode in [
+        "inherited-data",
+        "inherited-sender",
+        "inherited-memory",
+        "inherited-fragment",
+        "inherited-event",
+        "inherited-server",
+    ] {
+        for sandboxed in [false, true] {
+            let (server, name) = IpcOneShotServer::<Bootstrap>::new().unwrap();
+            let (notify, reported) = std::sync::mpsc::channel();
+            // This short-lived test process bounds children and never joins a refused accept.
+            std::thread::spawn(move || {
+                if let Ok((_, (data, reply, memory))) = server.accept() {
+                    let bytes = if mode == "inherited-fragment" {
+                        262_529
+                    } else {
+                        16
+                    };
+                    let verified = data == vec![71; bytes]
+                        && memory.as_deref()
+                            == (mode == "inherited-memory").then_some(b"parent mapping".as_slice())
+                        && reply.is_some() == (mode == "inherited-sender")
+                        && reply.is_none_or(|sender| sender.send(42).is_ok());
+                    let _ = notify.send(verified);
+                }
+            });
+            let name = wide(OsStr::new(&name));
+            let mode_wide = wide(OsStr::new(mode));
+            // SAFETY: all UTF-16 inputs remain live until the bounded child wait ends.
+            let code = unsafe {
+                launch_inherited_ipc(
+                    marker.as_ptr(),
+                    name.as_ptr(),
+                    mode_wide.as_ptr(),
+                    sandboxed,
+                )
+            };
+            let expected = if matches!(mode, "inherited-event" | "inherited-server") {
+                40
+            } else if sandboxed && mode != "inherited-data" {
+                38
+            } else {
+                0
+            };
+            assert_eq!(code, expected, "{mode} sandboxed={sandboxed}");
+            if code == 0 {
+                assert!(reported.recv_timeout(Duration::from_secs(1)).unwrap());
+                println!("parent_observed=true case={mode} sandboxed={sandboxed}");
+            } else {
+                assert!(reported.try_recv().is_err());
+            }
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     if args.len() == 7 && (args[0] == "--child" || args[0] == "--sandbox-child") {
         return ExitCode::from(child(&args));
     }
     assert_eq!(args.len(), 2);
+    #[cfg(inherited_bootstrap)]
+    if args[1] == "inherited" {
+        inherited_parent(&wide(&args[0]));
+        return ExitCode::SUCCESS;
+    }
     assert!(args[1] == "global" || args[1] == "local");
     let marker = wide(&args[0]);
     for sandboxed in [false, true] {

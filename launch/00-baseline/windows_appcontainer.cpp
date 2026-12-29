@@ -475,6 +475,57 @@ extern "C" int launch_child(const wchar_t *path, const wchar_t *endpoint, bool s
     return launch(path, endpoint, sandboxed, nullptr, nullptr);
 }
 
+#ifdef INHERITED_IPC_PROBE
+extern "C" uintptr_t take_inherited_ipc(uintptr_t value, DWORD parent)
+{
+    static bool taken = false;
+    HANDLE pipe = reinterpret_cast<HANDLE>(value);
+    DWORD flags = 0, owner = 0;
+    if (taken || !value || pipe == INVALID_HANDLE_VALUE || GetFileType(pipe) != FILE_TYPE_PIPE ||
+        !GetNamedPipeInfo(pipe, &flags, nullptr, nullptr, nullptr) || (flags & PIPE_SERVER_END))
+    {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return 0;
+    }
+    if (parent == GetCurrentProcessId() || !GetNamedPipeServerProcessId(pipe, &owner) || owner != parent)
+    {
+        SetLastError(ERROR_ACCESS_DENIED);
+        return 0;
+    }
+    HANDLE adopted = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), pipe, GetCurrentProcess(), &adopted,
+                         FILE_GENERIC_READ | FILE_GENERIC_WRITE, FALSE, 0))
+        return 0;
+    CloseHandle(pipe);
+    taken = true;
+    std::printf("inherited_endpoint_owner=%lu identity_verified=true\n", owner);
+    return reinterpret_cast<uintptr_t>(adopted);
+}
+
+extern "C" int launch_inherited_ipc(const wchar_t *path, const wchar_t *name, const wchar_t *mode, bool sandboxed)
+{
+    SECURITY_ATTRIBUTES inherit{sizeof(inherit), nullptr, TRUE};
+    const std::wstring pipe_name = L"\\\\.\\pipe\\LOCAL\\rust-ipc-" + std::wstring(name);
+    HANDLE pipe;
+    if (std::wcscmp(mode, L"inherited-event") == 0)
+        pipe = CreateEventW(&inherit, TRUE, FALSE, nullptr);
+    else if (std::wcscmp(mode, L"inherited-server") == 0)
+        pipe = CreateNamedPipeW((pipe_name + L"-rejected").c_str(), PIPE_ACCESS_DUPLEX,
+                                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS, 1, 0, 4096, 0, &inherit);
+    else
+        pipe = CreateFileW(pipe_name.c_str(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, 0, &inherit,
+                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (!pipe || pipe == INVALID_HANDLE_VALUE)
+        return 7;
+    const std::wstring endpoint = std::wstring(mode) + L" octane-inherited:" +
+                                  std::to_wstring(reinterpret_cast<uintptr_t>(pipe)) + L":" +
+                                  std::to_wstring(GetCurrentProcessId());
+    const int code = launch(path, endpoint.c_str(), sandboxed, pipe, nullptr);
+    CloseHandle(pipe);
+    return code;
+}
+#endif
+
 extern "C" int launch_preferences(const wchar_t *path, const uint8_t *data, DWORD size, bool sandboxed)
 {
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, nullptr);
