@@ -3,6 +3,7 @@
 Pass the ipc-channel rlib, its exact source directory, the matching
 servo_constellation rlib and native library directories from the same Servo build.
 Prefix the arguments with --inherited to test an inherited parent pipe endpoint.
+Use --brokered for one parent-adopted child sender without parent-process access.
 """
 
 import csv
@@ -19,7 +20,8 @@ from windows_appcontainer import run
 
 
 def main() -> int:
-    inherited = sys.argv[1:2] == ["--inherited"]
+    brokered = sys.argv[1:2] == ["--brokered"]
+    inherited = brokered or sys.argv[1:2] == ["--inherited"]
     if inherited:
         del sys.argv[1]
     ipc, source, constellation = (Path(value).resolve(strict=True) for value in sys.argv[1:4])
@@ -81,6 +83,34 @@ def main() -> int:
             if modified.count(entry) != 1:
                 raise ValueError("Expected exactly one pinned sender connect entry")
             modified = modified.replace(entry, entry + hook.replace("\n", newline.decode()).encode())
+            if brokered:
+                entry = b"            let raw_handle = OpenProcess(PROCESS_DUP_HANDLE, false, server_pid)?;"
+                hook = '''            extern "C" { fn ipc_export_target(pipe: usize, parent: u32) -> bool; }
+            if ipc_export_target(self.handle.as_raw().0 as usize, server_pid) {
+                return Ok((WinHandle::new(HANDLE(-2isize as _)), server_pid));
+            }
+
+'''
+                if modified.count(entry) != 1:
+                    raise ValueError("Expected one pinned remote process lookup")
+                modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
+                entry = b"        let mut new_handle: HANDLE = INVALID_HANDLE_VALUE;"
+                hook = '''        // Test-only broker marker, distinct from the current-process pseudo-handle.
+        if other_process.as_raw().0 as isize == -2 {
+            extern "C" { fn export_ipc_handle(handle: usize, flags: u32) -> usize; }
+            let remote = export_ipc_handle(handle.as_raw().0 as usize, flags.0);
+            if remote == 0 { return Err(WinError::from_thread()); }
+            return Ok(WinHandle::new(HANDLE(remote as _)));
+        }
+
+'''
+                if modified.count(entry) != 1:
+                    raise ValueError("Expected one pinned duplication function")
+                modified = modified.replace(entry, hook.replace("\n", newline.decode()).encode() + entry)
+                entry = b"            if self.is_valid() {"
+                if modified.count(entry) != 1:
+                    raise ValueError("Expected one pinned handle destructor")
+                modified = modified.replace(entry, b"            if self.is_valid() && self.handle.0 as isize != -2 {")
         backend.write_bytes(modified)
         print("backend_original_sha256=" + hashlib.sha256(original).hexdigest(), flush=True)
         print("backend_local_sha256=" + hashlib.sha256(backend.read_bytes()).hexdigest(), flush=True)
@@ -92,7 +122,14 @@ def main() -> int:
         obj = root / "launcher.obj"
         run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
             *(["/DINHERITED_IPC_PROBE"] if inherited else []),
+            *(["/DBROKERED_IPC_PROBE"] if brokered else []),
             "/c", launcher, f"/Fo{obj}")
+        broker_object = []
+        if brokered:
+            broker = root / "broker.obj"
+            run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
+                "/c", fixture.with_name("windows_ipc_broker.cpp"), f"/Fo{broker}")
+            broker_object = ["-C", f"link-arg={broker}"]
         marker = root / "private.txt"
         marker.write_text("private namespace fixture", encoding="utf-8")
         run("icacls.exe", marker, "/grant:r", f"*{owner}:(F)", "/inheritance:r")
@@ -100,13 +137,16 @@ def main() -> int:
         modes = [("global", ipc), ("local", local)]
         if inherited:
             modes.append(("inherited", local))
+        if brokered:
+            modes.append(("brokered", local))
         for mode, library in modes:
             exe = root / (mode + ".exe")
             run("rustc", "--edition=2024", "-Dwarnings", fixture, "-L", f"dependency={deps}",
                 *(["--cfg", "inherited_bootstrap"] if inherited else []),
+                *(["--cfg", "brokered_bootstrap"] if brokered else []),
                 "--extern", f"ipc_channel={library}", "--extern", f"servo_constellation={constellation}",
                 *native, "-C", "linker=lld-link.exe", "-C", "link-arg=/DEBUG:NONE",
-                "-C", f"link-arg={obj}", "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180)
+                "-C", f"link-arg={obj}", *broker_object, "-l", "userenv", "-l", "advapi32", "-o", exe, timeout=180)
             run("icacls.exe", exe, "/grant:r", "*S-1-15-2-1:(RX)")
             print(mode, "binary_sha256=" + hashlib.sha256(exe.read_bytes()).hexdigest(), flush=True)
             result = subprocess.run([exe, marker, mode], cwd=root, timeout=20)

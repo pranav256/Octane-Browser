@@ -17,6 +17,12 @@ unsafe extern "C" {
         mode: *const u16,
         sandboxed: bool,
     ) -> i32;
+    #[cfg(brokered_bootstrap)]
+    fn initialize_ipc_export(input: usize, output: usize, parent: u32);
+    #[cfg(brokered_bootstrap)]
+    fn check_ipc_export_refusals() -> bool;
+    #[cfg(brokered_bootstrap)]
+    fn finish_ipc_export(sandboxed: bool) -> bool;
 }
 
 fn wide(value: &OsStr) -> Vec<u16> {
@@ -57,7 +63,9 @@ fn child(args: &[OsString]) -> u8 {
         args[5].to_str().unwrap()
     );
     #[cfg(inherited_bootstrap)]
-    if args[5].to_str().unwrap().starts_with("inherited-") {
+    if args[5].to_str().unwrap().starts_with("inherited-")
+        || args[5].to_str().unwrap().starts_with("brokered-")
+    {
         return inherited_child(args);
     }
     let bootstrap = match IpcSender::<IpcSender<u8>>::connect(args[6].to_str().unwrap().to_owned())
@@ -135,6 +143,16 @@ fn inherited_child(args: &[OsString]) -> u8 {
         &IpcSender::<Bootstrap>::connect(endpoint.to_owned()).unwrap_err()
     ));
     println!("inherited_endpoint_rejections=6 case={mode}");
+    #[cfg(brokered_bootstrap)]
+    if mode == "brokered-sender" {
+        let input = args[3].to_str().unwrap().parse().unwrap();
+        let output = args[4].to_str().unwrap().parse().unwrap();
+        // SAFETY: the launcher retained these two control handles for this child.
+        unsafe {
+            initialize_ipc_export(input, output, parent);
+            assert!(check_ipc_export_refusals());
+        }
+    }
     let bytes = if mode == "inherited-fragment" {
         262_529
     } else {
@@ -143,7 +161,7 @@ fn inherited_child(args: &[OsString]) -> u8 {
     let (reply, receiver) = ipc::channel::<u8>().unwrap();
     let message = (
         vec![71; bytes],
-        (mode == "inherited-sender").then_some(reply),
+        mode.ends_with("-sender").then_some(reply),
         (mode == "inherited-memory").then(|| IpcSharedMemory::from_bytes(b"parent mapping")),
     );
     match bootstrap.send(message) {
@@ -154,26 +172,36 @@ fn inherited_child(args: &[OsString]) -> u8 {
         }
         Err(error) => panic!("inherited bootstrap {mode}: {error:?}"),
     }
-    if mode == "inherited-sender" {
+    if mode.ends_with("-sender") {
         assert_eq!(
             receiver.try_recv_timeout(Duration::from_secs(1)).unwrap(),
             42
         );
+    }
+    #[cfg(brokered_bootstrap)]
+    if mode == "brokered-sender" {
+        // SAFETY: the measured control exchange owns the retained handles until finish.
+        assert!(unsafe { finish_ipc_export(args[0] == "--sandbox-child") });
     }
     println!("parent_bootstrap=sent case={mode} bytes={bytes}");
     0
 }
 
 #[cfg(inherited_bootstrap)]
-fn inherited_parent(marker: &[u16]) {
-    for mode in [
-        "inherited-data",
-        "inherited-sender",
-        "inherited-memory",
-        "inherited-fragment",
-        "inherited-event",
-        "inherited-server",
-    ] {
+fn inherited_parent(marker: &[u16], brokered: bool) {
+    let cases: &[&str] = if brokered {
+        &["brokered-sender"]
+    } else {
+        &[
+            "inherited-data",
+            "inherited-sender",
+            "inherited-memory",
+            "inherited-fragment",
+            "inherited-event",
+            "inherited-server",
+        ]
+    };
+    for &mode in cases {
         for sandboxed in [false, true] {
             let (server, name) = IpcOneShotServer::<Bootstrap>::new().unwrap();
             let (notify, reported) = std::sync::mpsc::channel();
@@ -188,7 +216,7 @@ fn inherited_parent(marker: &[u16]) {
                     let verified = data == vec![71; bytes]
                         && memory.as_deref()
                             == (mode == "inherited-memory").then_some(b"parent mapping".as_slice())
-                        && reply.is_some() == (mode == "inherited-sender")
+                        && reply.is_some() == mode.ends_with("-sender")
                         && reply.is_none_or(|sender| sender.send(42).is_ok());
                     let _ = notify.send(verified);
                 }
@@ -206,7 +234,7 @@ fn inherited_parent(marker: &[u16]) {
             };
             let expected = if matches!(mode, "inherited-event" | "inherited-server") {
                 40
-            } else if sandboxed && mode != "inherited-data" {
+            } else if sandboxed && mode != "inherited-data" && !brokered {
                 38
             } else {
                 0
@@ -230,7 +258,12 @@ fn main() -> ExitCode {
     assert_eq!(args.len(), 2);
     #[cfg(inherited_bootstrap)]
     if args[1] == "inherited" {
-        inherited_parent(&wide(&args[0]));
+        inherited_parent(&wide(&args[0]), false);
+        return ExitCode::SUCCESS;
+    }
+    #[cfg(brokered_bootstrap)]
+    if args[1] == "brokered" {
+        inherited_parent(&wide(&args[0]), true);
         return ExitCode::SUCCESS;
     }
     assert!(args[1] == "global" || args[1] == "local");

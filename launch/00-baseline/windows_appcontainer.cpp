@@ -20,7 +20,7 @@ extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, ui
     DWORD message = 0, bytes = 0;
     HANDLE input = reinterpret_cast<HANDLE>(pipe);
     BOOL read = ReadFile(input, &message, sizeof(message), &bytes, nullptr);
-#if !defined(ENDPOINT_TRANSFER_PROBE) && !defined(CHILD_ENDPOINT_PROBE)
+#if !defined(ENDPOINT_TRANSFER_PROBE) && !defined(CHILD_ENDPOINT_PROBE) && !defined(BROKERED_IPC_PROBE)
     CloseHandle(input);
 #endif
     if (!read || bytes != sizeof(message) || message != completion_challenge)
@@ -28,7 +28,7 @@ extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, ui
     HANDLE output = reinterpret_cast<HANDLE>(reply);
     message += 1;
     BOOL sent = WriteFile(output, &message, sizeof(message), &bytes, nullptr);
-#ifndef CHILD_ENDPOINT_PROBE
+#if !defined(CHILD_ENDPOINT_PROBE) && !defined(BROKERED_IPC_PROBE)
     CloseHandle(output);
 #endif
     if (!sent || bytes != sizeof(message))
@@ -269,6 +269,10 @@ extern "C" bool receive_endpoints(uintptr_t pipe, uintptr_t *rx, uintptr_t *tx)
 #ifdef CHILD_ENDPOINT_PROBE
 extern "C" bool verify_child_endpoints(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline);
 #endif
+#ifdef BROKERED_IPC_PROBE
+extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline);
+extern "C" void remember_inherited_ipc(HANDLE pipe);
+#endif
 
 static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, HANDLE rx, HANDLE tx)
 {
@@ -323,7 +327,11 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         CloseHandle(writer);
         writer = nullptr;
 #else
-        if (paint)
+        if (paint
+#ifdef BROKERED_IPC_PROBE
+            || std::wcsncmp(endpoint, L"brokered-", 9) == 0
+#endif
+        )
         {
             CloseHandle(writer);
             writer = nullptr;
@@ -348,6 +356,11 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
 #endif
 #ifdef CHILD_ENDPOINT_PROBE
         if (resumed && !verify_child_endpoints(child.hProcess, reply, output, deadline))
+            resumed = false;
+#endif
+#ifdef BROKERED_IPC_PROBE
+        if (resumed && std::wcsncmp(endpoint, L"brokered-", 9) == 0 &&
+            !verify_ipc_export(child.hProcess, reply, output, deadline))
             resumed = false;
 #endif
         DWORD total = 0;
@@ -498,6 +511,9 @@ extern "C" uintptr_t take_inherited_ipc(uintptr_t value, DWORD parent)
         return 0;
     CloseHandle(pipe);
     taken = true;
+#ifdef BROKERED_IPC_PROBE
+    remember_inherited_ipc(adopted);
+#endif
     std::printf("inherited_endpoint_owner=%lu identity_verified=true\n", owner);
     return reinterpret_cast<uintptr_t>(adopted);
 }
