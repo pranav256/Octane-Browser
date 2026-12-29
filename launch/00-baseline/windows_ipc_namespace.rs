@@ -103,7 +103,12 @@ fn denied(error: &std::io::Error) -> bool {
 }
 
 #[cfg(inherited_bootstrap)]
-type Bootstrap = (Vec<u8>, Option<IpcSender<u8>>, Option<IpcSharedMemory>);
+type Bootstrap = (
+    Vec<u8>,
+    Option<IpcSender<u8>>,
+    Option<IpcSharedMemory>,
+    Option<ipc::IpcReceiver<u8>>,
+);
 
 #[cfg(inherited_bootstrap)]
 fn invalid_handle(error: &std::io::Error) -> bool {
@@ -153,17 +158,24 @@ fn inherited_child(args: &[OsString]) -> u8 {
             assert!(check_ipc_export_refusals());
         }
     }
-    let bytes = if mode == "inherited-fragment" {
+    let bytes = if mode.ends_with("-fragment") {
         262_529
     } else {
         16
     };
     let (reply, receiver) = ipc::channel::<u8>().unwrap();
+    let (origin, incoming) = if mode.ends_with("-receiver") {
+        let (sender, receiver) = ipc::channel::<u8>().unwrap();
+        (Some(sender), Some(receiver))
+    } else {
+        (None, None)
+    };
     let message = (
         vec![71; bytes],
         mode.ends_with("-sender").then_some(reply),
         mode.ends_with("-memory")
             .then(|| IpcSharedMemory::from_bytes(b"parent mapping")),
+        incoming,
     );
     match bootstrap.send(message) {
         Ok(()) => (),
@@ -179,6 +191,9 @@ fn inherited_child(args: &[OsString]) -> u8 {
             42
         );
     }
+    if let Some(origin) = origin {
+        origin.send(42).unwrap();
+    }
     #[cfg(brokered_bootstrap)]
     if mode.starts_with("brokered-") {
         // SAFETY: the measured control exchange owns the retained handles until finish.
@@ -191,7 +206,12 @@ fn inherited_child(args: &[OsString]) -> u8 {
 #[cfg(inherited_bootstrap)]
 fn inherited_parent(marker: &[u16], brokered: bool) {
     let cases: &[&str] = if brokered {
-        &["brokered-sender", "brokered-memory"]
+        &[
+            "brokered-sender",
+            "brokered-memory",
+            "brokered-receiver",
+            "brokered-fragment",
+        ]
     } else {
         &[
             "inherited-data",
@@ -208,8 +228,8 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
             let (notify, reported) = std::sync::mpsc::channel();
             // This short-lived test process bounds children and never joins a refused accept.
             std::thread::spawn(move || {
-                if let Ok((_, (data, reply, memory))) = server.accept() {
-                    let bytes = if mode == "inherited-fragment" {
+                if let Ok((_, (data, reply, memory, incoming))) = server.accept() {
+                    let bytes = if mode.ends_with("-fragment") {
                         262_529
                     } else {
                         16
@@ -220,7 +240,11 @@ fn inherited_parent(marker: &[u16], brokered: bool) {
                                 .ends_with("-memory")
                                 .then_some(b"parent mapping".as_slice())
                         && reply.is_some() == mode.ends_with("-sender")
-                        && reply.is_none_or(|sender| sender.send(42).is_ok());
+                        && reply.is_none_or(|sender| sender.send(42).is_ok())
+                        && incoming.is_some() == mode.ends_with("-receiver")
+                        && incoming.is_none_or(|receiver| {
+                            matches!(receiver.try_recv_timeout(Duration::from_secs(1)), Ok(42))
+                        });
                     let _ = notify.send(verified);
                 }
             });

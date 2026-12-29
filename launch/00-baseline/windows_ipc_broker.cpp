@@ -100,10 +100,11 @@ extern "C" bool check_ipc_export_refusals()
                   rejected(Offer{next_sequence++, 0, 3, 1}, ERROR_INVALID_PARAMETER) &&
                   rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(event), 2, 0}, ERROR_INVALID_HANDLE) &&
                   rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(inherited), 2, 0}, ERROR_INVALID_HANDLE) &&
-                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(readonly), 2, 0}, ERROR_INVALID_PARAMETER);
+                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(readonly), 2, 0}, ERROR_INVALID_PARAMETER) &&
+                  rejected(Offer{next_sequence++, reinterpret_cast<uintptr_t>(replies), 3, 0}, ERROR_ACCESS_DENIED);
     CloseHandle(event);
     CloseHandle(readonly);
-    std::printf("broker_export_refusals=%d count=9\n", valid);
+    std::printf("broker_export_refusals=%d count=10\n", valid);
     return valid;
 }
 
@@ -172,13 +173,13 @@ static DWORD adopt_mapping(HANDLE candidate, HANDLE &adopted)
 
 extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline)
 {
-    // shortcut: one sender or 14-byte mapping view, add length framing and cancellation cleanup before production use.
+    // shortcut: one pipe endpoint or 14-byte mapping view, add length framing and cancellation cleanup before production use.
     DWORD ready = 0;
     if (!read_until(input, &ready, sizeof(ready), deadline) || ready != completed)
         return false;
     uintptr_t sequence = 1;
     unsigned accepted = 0, rejected = 0;
-    for (unsigned count = 0; count < 13; ++count)
+    for (unsigned count = 0; count < 14; ++count)
     {
         Offer offer{};
         if (!read_until(input, &offer, sizeof(offer), deadline))
@@ -193,7 +194,7 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                 response.error = ERROR_INVALID_PARAMETER;
             else if (!offer.operation)
             {
-                if (offer.source || accepted != 1 || rejected != 11)
+                if (offer.source || accepted != 1 || rejected != 12)
                     return false;
                 std::printf("broker_exports_verified=1 rejected=%u child=%lu\n", rejected, GetProcessId(child));
                 return write_value(output, &response, sizeof(response));
@@ -203,7 +204,7 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
             else
             {
                 HANDLE candidate = nullptr, adopted = nullptr;
-                DWORD flags = 0, owner = 0;
+                DWORD flags = 0, owner = 0, client = 0;
                 if (!DuplicateHandle(child, reinterpret_cast<HANDLE>(offer.source), GetCurrentProcess(),
                                      &candidate, 0, FALSE, DUPLICATE_SAME_ACCESS))
                     response.error = ERROR_INVALID_HANDLE;
@@ -212,13 +213,18 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                     if (offer.operation == 2)
                         response.error = adopt_mapping(candidate, adopted);
                     else if (GetFileType(candidate) != FILE_TYPE_PIPE ||
-                        !GetNamedPipeInfo(candidate, &flags, nullptr, nullptr, nullptr) || (flags & PIPE_SERVER_END))
+                        !GetNamedPipeInfo(candidate, &flags, nullptr, nullptr, nullptr))
                         response.error = ERROR_INVALID_HANDLE;
                     else if (!GetNamedPipeServerProcessId(candidate, &owner) || owner != GetProcessId(child))
+                        response.error = ERROR_ACCESS_DENIED;
+                    else if (!GetNamedPipeClientProcessId(candidate, &client) || client != GetProcessId(child))
                         response.error = ERROR_ACCESS_DENIED;
                     else if (!DuplicateHandle(GetCurrentProcess(), candidate, GetCurrentProcess(), &adopted,
                                                FILE_GENERIC_READ | FILE_GENERIC_WRITE, FALSE, 0))
                         response.error = GetLastError();
+                    else
+                        std::printf("broker_pipe_owner=%lu client=%lu server_end=%d verified=true\n",
+                                    owner, client, (flags & PIPE_SERVER_END) != 0);
                     CloseHandle(candidate);
                     if (response.error == ERROR_SUCCESS)
                     {

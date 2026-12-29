@@ -3,7 +3,7 @@
 Pass the ipc-channel rlib, its exact source directory, the matching
 servo_constellation rlib and native library directories from the same Servo build.
 Prefix the arguments with --inherited to test an inherited parent pipe endpoint.
-Use --brokered for parent-adopted sender and mapping probes without parent-process access.
+Use --brokered for typed endpoint, mapping and fragmented-message probes.
 """
 
 import csv
