@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <climits>
 #include <cstdio>
+#include <cwchar>
 #include <cassert>
 #include <thread>
 
@@ -419,6 +420,38 @@ extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options)
     return result.target + (invalid_ticket ? 8 : 0);
 }
 
+extern "C" bool check_callback_export_refusals()
+{
+    wchar_t name[128]{};
+    swprintf_s(name, L"\\\\.\\pipe\\LOCAL\\octane-callback-refusal-%lu", GetCurrentProcessId());
+    HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+    if (server == INVALID_HANDLE_VALUE)
+        return false;
+    HANDLE client = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+    bool valid = client != INVALID_HANDLE_VALUE &&
+                 (ConnectNamedPipe(server, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED);
+    if (valid)
+    {
+        const auto response = exchange(Offer{next_sequence++, reinterpret_cast<uintptr_t>(server), 3, 0});
+        valid = response.error == ERROR_ACCESS_DENIED && !response.target;
+    }
+    if (client != INVALID_HANDLE_VALUE)
+        valid = CloseHandle(client) && valid;
+    valid = CloseHandle(server) && valid;
+    std::printf("broker_callback_server_end_refused=%d\n", valid);
+    HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
+    bool mapping_refused = false;
+    if (mapping)
+    {
+        const auto response = exchange(Offer{next_sequence++, reinterpret_cast<uintptr_t>(mapping), 2, 0});
+        mapping_refused = response.error == ERROR_ACCESS_DENIED && !response.target;
+        mapping_refused = CloseHandle(mapping) && mapping_refused;
+    }
+    std::printf("broker_callback_mapping_refused=%d\n", mapping_refused);
+    return valid && mapping_refused;
+}
+
 extern "C" bool abort_ipc_export(unsigned fault)
 {
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4096, nullptr);
@@ -488,7 +521,7 @@ static DWORD adopt_mapping(HANDLE candidate, HANDLE &adopted)
     return valid ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
 }
 
-extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required)
+extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required, bool callback_only)
 {
     // shortcut: one receipt thread and at most four exports, qualify actual content graphs before production use.
     uintptr_t id = 0;
@@ -503,7 +536,7 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
         return false;
     uintptr_t sequence = 1;
     unsigned accepted = 0, rejected = 0;
-    const unsigned refusals = required == 4 ? 15 : 13;
+    const unsigned refusals = required == 4 || callback_only ? 15 : 13;
     for (unsigned count = 0; count < required + refusals + 1; ++count)
     {
         Offer offer{};
@@ -549,13 +582,23 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
                 else
                 {
                     if (offer.operation == 2)
+                    {
                         response.error = adopt_mapping(candidate, adopted);
+                        if (callback_only && response.error == ERROR_SUCCESS)
+                        {
+                            CloseHandle(adopted);
+                            adopted = nullptr;
+                            response.error = ERROR_ACCESS_DENIED;
+                        }
+                    }
                     else if (GetFileType(candidate) != FILE_TYPE_PIPE ||
                         !GetNamedPipeInfo(candidate, &flags, nullptr, nullptr, nullptr))
                         response.error = ERROR_INVALID_HANDLE;
                     else if (!GetNamedPipeServerProcessId(candidate, &owner) || owner != GetProcessId(child))
                         response.error = ERROR_ACCESS_DENIED;
                     else if (!GetNamedPipeClientProcessId(candidate, &client) || client != GetProcessId(child))
+                        response.error = ERROR_ACCESS_DENIED;
+                    else if (callback_only && (flags & PIPE_SERVER_END))
                         response.error = ERROR_ACCESS_DENIED;
                     else if (!DuplicateHandle(GetCurrentProcess(), candidate, GetCurrentProcess(), &adopted,
                                                FILE_GENERIC_READ | FILE_GENERIC_WRITE, FALSE, 0))
