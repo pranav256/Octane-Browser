@@ -1,10 +1,6 @@
 // shortcut: forwards through an unsandboxed proxy, replace before production containment.
 type Content = servo_constellation::UnprivilegedContent;
 type Delivery = (Content, ipc_channel::ipc::IpcSender<()>);
-type FetchDelivery = (
-    net_traits::request::RequestId,
-    servo_base::generic_channel::GenericCallback<net_traits::FetchResponseMsg>,
-);
 const FETCH_BODY: &[u8] = b"octane callback resource control";
 
 unsafe extern "C" {
@@ -33,11 +29,21 @@ unsafe extern "C" {
         invalid: bool,
     );
     fn check_ipc_export_refusals() -> bool;
-    fn check_callback_export_refusals() -> bool;
+    fn finish_ipc_bootstrap(sandboxed: bool) -> bool;
+    fn arm_ipc_destination() -> bool;
+    fn check_ipc_destination() -> bool;
+    fn check_ipc_runtime_refusals() -> bool;
+    fn await_ipc_runtime_receipt(bootstrap: usize, timeout_ms: u32) -> usize;
+    fn arm_ipc_runtime_receiver() -> bool;
     fn finish_ipc_export(sandboxed: bool) -> bool;
     fn begin_ipc_receipt(required: u32) -> usize;
     fn expect_ipc_receipt(id: usize);
     fn end_ipc_receipt(id: usize) -> u32;
+    fn launch_ipc_receipt(bootstrap: usize) -> usize;
+    fn cancel_ipc_receipt(bootstrap: usize) -> bool;
+    fn check_ipc_callback_drop(released: bool) -> bool;
+    fn observe_ipc_receive_return(receipt: usize, failed: bool) -> bool;
+    fn check_ipc_partial_cancel(bootstrap: usize) -> bool;
 }
 
 fn wide(value: &str) -> Vec<u16> {
@@ -73,7 +79,12 @@ pub fn run(args: &[String]) -> bool {
         let sandboxed = mode.ends_with("-sandbox");
         let execute = mode.starts_with("--execute-");
         let fetch = mode.starts_with("--fetch-");
-        let fixture = fetch.then(fetch_fixture);
+        let fetch_fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+        assert!(matches!(
+            fetch_fault.as_str(),
+            "" | "launch" | "late" | "disconnect" | "timeout" | "claimed" | "partial"
+        ));
+        let fixture = (fetch && fetch_fault.is_empty()).then(fetch_fixture);
         let provider = mode
             .strip_prefix("--namespace-provider-")
             .or_else(|| mode.strip_prefix("--execute-provider-"));
@@ -104,6 +115,8 @@ pub fn run(args: &[String]) -> bool {
         command.arg("--page").env(super::MODE, mode);
         if let Some((url, _)) = &fixture {
             command.env("OCTANE_FETCH_URL", url);
+        } else if fetch {
+            command.env("OCTANE_FETCH_URL", "http://127.0.0.1:9/callback-control");
         }
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -112,6 +125,63 @@ pub fn run(args: &[String]) -> bool {
         eprint!("{stderr}");
         assert!(output.status.success());
         assert!(!stderr.contains("panicked at"));
+        if fetch && !fetch_fault.is_empty() {
+            assert_eq!(stderr.matches("embedder notified").count(), 1);
+            assert!(stderr.contains(&format!(
+                "startup_graph_fetch_fault={fetch_fault} sandboxed={sandboxed} transfer_stopped=true cleanup=true"
+            )));
+            let cleanup = match fetch_fault.as_str() {
+                "disconnect" | "timeout" | "partial" => "accepted=1 claimed=0 closed=1",
+                "claimed" => "accepted=1 claimed=1 closed=0",
+                _ => "accepted=0 claimed=0 closed=0",
+            };
+            assert!(stdout.contains(&format!("broker_cleanup {cleanup} verified=1")));
+            if matches!(fetch_fault.as_str(), "disconnect" | "timeout" | "partial") {
+                assert!(stdout.contains(&format!(
+                    "broker_callback_fault={fetch_fault} operation=3 accepted=true controls_open=true"
+                )));
+                let token = u8::from(sandboxed);
+                assert!(stdout.contains(&format!(
+                    "container_expected={token} container_observed={token} token_measured=1 child_exit=254"
+                )));
+                if fetch_fault == "timeout" {
+                    assert!(stdout.contains(
+                        "broker_runtime_receive_failed deadline_expired=1 child_running=1 controls_open=1"
+                    ));
+                }
+            }
+            if fetch_fault == "partial" {
+                for (prefix, suffix) in [
+                    ("broker_partial_pending receipt=", " buffered=4"),
+                    (
+                        "broker_partial_cancel receipt=",
+                        " pending=true exact_operation=true child_running=true controls_open=true",
+                    ),
+                    ("broker_partial_completion receipt=", " aborted=true"),
+                    ("broker_partial_receive_return receipt=", " failed=true"),
+                    (
+                        "broker_partial_verified receipt=",
+                        " child_running=true controls_open=true",
+                    ),
+                    ("broker_partial_before_terminate=", "1"),
+                ] {
+                    let mut lines = stdout.lines().filter(|line| line.starts_with(prefix));
+                    let line = lines.next().unwrap_or_else(|| panic!("missing {prefix}"));
+                    assert!(lines.next().is_none(), "repeated {prefix}");
+                    assert!(line.ends_with(suffix), "unexpected {line}");
+                }
+            }
+            if fetch_fault == "claimed" {
+                assert!(
+                    stdout.contains("broker_typed_callback_drop released=true reused=1 valid=1")
+                );
+                assert_eq!(stdout.matches("broker_parent_receipt=").count(), 2);
+            }
+            if sandboxed && fetch_fault != "launch" {
+                assert!(stdout.contains("profile_cleanup=0x00000000"));
+            }
+            return true;
+        }
         assert_eq!(
             stderr.matches("embedder notified").count(),
             usize::from(!execute)
@@ -179,9 +249,21 @@ pub fn run(args: &[String]) -> bool {
         )));
         assert!(stdout.contains(&format!(
             "broker_exports_verified=1 rejected={}",
-            if fetch { 15 } else { 13 }
+            if fetch { 16 } else { 13 }
         )));
         if fetch {
+            assert!(stdout.contains("broker_exports_verified=1 rejected=13"));
+            assert_eq!(
+                stdout
+                    .matches("broker_cleanup accepted=1 claimed=1 closed=0 verified=1")
+                    .count(),
+                2
+            );
+            assert!(stdout.contains("receiver_bound=true"));
+            assert!(stdout.contains("broker_cross_phase_replay_refused=1"));
+            assert!(stdout.contains("broker_runtime_destination_refusals=6 verified=1"));
+            assert!(stderr.contains("startup_graph_fetch_request_refusals=4 verified=true"));
+            assert!(stderr.contains("startup_graph_fetch=sent_after_delivery"));
             assert!(stdout.contains("broker_callback_server_end_refused=1"));
             assert!(stdout.contains("broker_callback_mapping_refused=1"));
             assert!(stdout.contains("server_end=0 verified=true"));
@@ -379,24 +461,61 @@ fn check_fetch_callback(
     use net_traits::FetchResponseMsg;
     use std::time::{Duration, Instant};
 
-    servo::opts::initialize_options(servo::Opts {
-        multiprocess: true,
-        ..Default::default()
-    });
-    let bootstrap = ipc_channel::ipc::IpcSender::<FetchDelivery>::connect(args[6].clone()).unwrap();
+    let bootstrap = ipc_channel::ipc::IpcSender::connect(args[6].clone()).unwrap();
     // SAFETY: these control handles were measured by check_child and belong to this child.
     unsafe {
         initialize_ipc_export(input, output, parent, false, false);
         assert!(check_ipc_export_refusals());
-        assert!(check_callback_export_refusals());
     }
+    let (sender, receiver) = ipc_channel::ipc::channel::<Delivery>().unwrap();
+    bootstrap.send(sender).unwrap();
+    let (content, complete) = receiver.try_recv_timeout(Duration::from_secs(3)).unwrap();
+    let Content::ScriptEventLoop(info) = &content else {
+        panic!("Expected actual script startup graph")
+    };
+    assert!(content.opts().multiprocess);
+    let preference = &content.prefs().dom_testbinding_preference_value_string_test;
+    assert_eq!(preference.len(), 256 * 1024);
+    assert!(preference.bytes().all(|value| value == b'x'));
+    servo::opts::initialize_options(content.opts());
+    complete.send(()).unwrap();
+    // SAFETY: runtime admission waits for both graph delivery and the actual relay receive.
+    let ready = unsafe { finish_ipc_bootstrap(sandboxed) };
+    if std::env::var("OCTANE_FETCH_FAULT").as_deref() == Ok("late") {
+        assert!(!ready);
+        return;
+    }
+    assert!(ready);
+    // SAFETY: runtime admission has completed on the measured child control handles.
+    assert!(unsafe { check_ipc_runtime_refusals() });
     let id = net_traits::request::RequestId::default();
     let (sender, messages) = std::sync::mpsc::channel();
     let callback = servo_base::generic_channel::GenericCallback::new(move |message| {
         let _ = sender.send(message);
     })
     .unwrap();
-    bootstrap.send((id, callback)).unwrap();
+    // SAFETY: only the immediately following resource send may register its destination.
+    assert!(unsafe { arm_ipc_destination() });
+    let sent = info.initial_script_state.resource_threads.core_thread.send(
+        net_traits::CoreResourceMsg::Fetch(
+            fixed_fetch_request(id),
+            net_traits::FetchChannels::ResponseMsg(callback),
+        ),
+    );
+    let fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+    if matches!(fault.as_str(), "disconnect" | "timeout") {
+        assert!(sent.is_err());
+        return;
+    }
+    sent.unwrap();
+    // SAFETY: validates the captured destination without changing admission.
+    assert!(unsafe { check_ipc_destination() });
+    eprintln!("startup_graph_fetch=sent_after_delivery");
+    if fault == "claimed" {
+        // SAFETY: completion waits until the proxy has claimed the actual typed callback.
+        assert!(unsafe { finish_ipc_export(sandboxed) });
+        return;
+    }
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut response = false;
     let mut body = Vec::new();
@@ -439,6 +558,11 @@ fn check_fetch_callback(
         }
     }
     assert!(eof);
+    servo_constellation::FromScriptLogger::report_startup_failure(
+        &info.initial_script_state.script_to_constellation_sender,
+        info.initial_script_state.id,
+        super::PAYLOAD_INSPECTED.into(),
+    );
     // SAFETY: the one callback export is consumed before the broker closes its control pipes.
     assert!(unsafe { finish_ipc_export(sandboxed) });
     eprintln!(
@@ -447,57 +571,200 @@ fn check_fetch_callback(
     );
 }
 
-fn forward_fetch_callback(content: Content, sandboxed: bool) {
-    use ipc_channel::ipc::IpcOneShotServer;
+fn fixed_fetch_request(id: net_traits::request::RequestId) -> net_traits::request::RequestBuilder {
     use net_traits::request::{CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder};
+    let url = servo::ServoUrl::parse(&std::env::var("OCTANE_FETCH_URL").unwrap()).unwrap();
+    let url = net_traits::blob_url_store::UrlWithBlobClaim::new(url, None);
+    let mut request =
+        RequestBuilder::new(None, url.clone(), Referrer::NoReferrer).origin(url.origin());
+    request.id = id;
+    request.cache_mode = CacheMode::NoStore;
+    request.credentials_mode = CredentialsMode::Omit;
+    request.redirect_mode = RedirectMode::Error;
+    request
+}
+
+fn valid_fetch_request(message: &net_traits::CoreResourceMsg) -> bool {
+    let net_traits::CoreResourceMsg::Fetch(request, net_traits::FetchChannels::ResponseMsg(_)) =
+        message
+    else {
+        return false;
+    };
+    let expected = serde_json::to_value(fixed_fetch_request(request.id)).unwrap();
+    serde_json::to_value(request).is_ok_and(|received| received == expected)
+}
+
+fn check_fetch_requests() {
+    use net_traits::{CoreResourceMsg, FetchChannels};
+    let request = fixed_fetch_request(Default::default());
+    let callback = || {
+        servo_base::generic_channel::GenericCallback::<net_traits::FetchResponseMsg>::new(|_| {})
+            .unwrap()
+    };
+    assert!(valid_fetch_request(&CoreResourceMsg::Fetch(
+        request.clone(),
+        FetchChannels::ResponseMsg(callback())
+    )));
+    let mut altered = request.clone();
+    altered.credentials_mode = net_traits::request::CredentialsMode::Include;
+    assert!(!valid_fetch_request(&CoreResourceMsg::Fetch(
+        altered,
+        FetchChannels::ResponseMsg(callback())
+    )));
+    let mut altered = request.clone();
+    altered.redirect_mode = net_traits::request::RedirectMode::Follow;
+    assert!(!valid_fetch_request(&CoreResourceMsg::Fetch(
+        altered,
+        FetchChannels::ResponseMsg(callback())
+    )));
+    assert!(!valid_fetch_request(&CoreResourceMsg::Fetch(
+        request,
+        FetchChannels::Prefetch
+    )));
+    assert!(!valid_fetch_request(&CoreResourceMsg::Cancel(Vec::new())));
+    eprintln!("startup_graph_fetch_request_refusals=4 verified=true");
+}
+
+fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
+    use ipc_channel::ipc::IpcOneShotServer;
+    use std::time::{Duration, Instant};
 
     servo::opts::initialize_options(content.opts());
-    let Content::ScriptEventLoop(info) = content else {
+    check_fetch_requests();
+    let Content::ScriptEventLoop(info) = &mut content else {
         panic!("Expected script graph")
     };
-    let resource = info.initial_script_state.resource_threads.core_thread;
-    let (server, name) = IpcOneShotServer::<FetchDelivery>::new().unwrap();
-    // SAFETY: the only admitted payload is one callback sender from this launch's inherited pipe.
+    let fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+    let failure = (!fault.is_empty()).then(|| {
+        (
+            info.initial_script_state
+                .script_to_constellation_sender
+                .clone(),
+            info.initial_script_state.id,
+        )
+    });
+    let (relay, messages) = servo_base::generic_channel::channel().unwrap();
+    let resource = std::mem::replace(
+        &mut info.initial_script_state.resource_threads.core_thread,
+        relay,
+    );
+    let (server, name) = IpcOneShotServer::<ipc_channel::ipc::IpcSender<Delivery>>::new().unwrap();
+    // SAFETY: only one bootstrap sender is admitted before the graph is delivered.
     let receipt = unsafe { begin_ipc_receipt(1) };
     assert_ne!(receipt, 0);
+    let wait_ms = if fault == "late" { 0 } else { 4000 };
+    let hold_callback = fault == "claimed";
+    let partial_frame = fault == "partial";
     let transfer = std::thread::spawn(move || {
-        // SAFETY: this thread owns the server and its single callback receipt.
+        // SAFETY: the one-shot accept binds its actual receiver to this thread.
         unsafe { expect_ipc_receipt(receipt) };
-        let (_, (id, callback)) = server.accept().unwrap();
-        // SAFETY: clear the expectation before unrelated receives on this thread.
+        let accepted = server.accept();
+        // SAFETY: the bootstrap claim completed before graph and ACK transport.
         unsafe { expect_ipc_receipt(0) };
-        let url = servo::ServoUrl::parse(&std::env::var("OCTANE_FETCH_URL").unwrap()).unwrap();
-        let url = net_traits::blob_url_store::UrlWithBlobClaim::new(url, None);
-        let mut request =
-            RequestBuilder::new(None, url.clone(), Referrer::NoReferrer).origin(url.origin());
-        request.id = id;
-        request.cache_mode = CacheMode::NoStore;
-        request.credentials_mode = CredentialsMode::Omit;
-        request.redirect_mode = RedirectMode::Error;
-        // The worker supplies no URL, headers, body or resource-message variant.
-        resource
-            .send(net_traits::CoreResourceMsg::Fetch(
-                request,
-                net_traits::FetchChannels::ResponseMsg(callback),
-            ))
-            .unwrap();
+        let Ok((_, sender)) = accepted else {
+            return (false, None);
+        };
+        let (complete, received) = ipc_channel::ipc::channel().unwrap();
+        sender.send((content, complete)).unwrap();
+        received.try_recv_timeout(Duration::from_secs(3)).unwrap();
+        // SAFETY: the ACK precedes publication of the second serial receipt.
+        let runtime = unsafe { await_ipc_runtime_receipt(receipt, wait_ms) };
+        if runtime == 0 {
+            return (false, None);
+        }
+        // SAFETY: the next ordinary receive must bind before runtime readiness is signalled.
+        unsafe {
+            expect_ipc_receipt(runtime);
+            assert!(arm_ipc_runtime_receiver());
+        }
+        let message = messages.try_recv_timeout(Duration::from_secs(3));
+        if partial_frame {
+            // SAFETY: the completion hook has observed this receipt's aborted kernel read.
+            assert!(unsafe { observe_ipc_receive_return(runtime, message.is_err()) });
+        }
+        // SAFETY: no subsequent receive may consume this receipt.
+        unsafe { expect_ipc_receipt(0) };
+        let Ok(message) = message else {
+            return (false, None);
+        };
+        assert!(
+            valid_fetch_request(&message),
+            "Altered runtime fetch request"
+        );
+        if hold_callback {
+            return (false, Some(message));
+        }
+        resource.send(message).unwrap();
+        (true, None)
     });
     let marker = wide(&std::env::var("OCTANE_GRAPH_MARKER").unwrap());
-    let name = wide(&name);
+    let name = wide(&if fault == "launch" {
+        format!("{name}-missing")
+    } else {
+        name
+    });
     let mode = wide("brokered-fetch");
     // SAFETY: borrowed buffers remain alive through the bounded child lifetime.
+    let code =
+        unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) };
+    eprintln!("startup_graph_fetch_native_return={code}");
+    if partial_frame {
+        // SAFETY: verification records completion and receive return before terminating the child.
+        assert!(unsafe { check_ipc_partial_cancel(receipt) });
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !transfer.is_finished() {
+        // SAFETY: the child is reaped, and the retained alias outlives receive completion.
+        assert!(unsafe { cancel_ipc_receipt(receipt) });
+        assert!(Instant::now() < deadline, "Fetch transfer did not stop");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (transferred, callback) = transfer.join().unwrap();
+    // SAFETY: both publishers have stopped, including late runtime receipt publication.
+    let active = unsafe { launch_ipc_receipt(receipt) };
+    assert_ne!(active, 0);
+    // SAFETY: the launcher reaped the child and the only receiving thread has stopped.
+    let closed = unsafe { end_ipc_receipt(active) };
     assert_eq!(
-        unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) },
-        0
+        closed,
+        u32::from(matches!(
+            fault.as_str(),
+            "disconnect" | "timeout" | "partial"
+        ))
     );
-    transfer.join().unwrap();
-    // SAFETY: the launcher reaped the child and the callback was consumed by the resource service.
-    assert_eq!(unsafe { end_ipc_receipt(receipt) }, 0);
-    servo_constellation::FromScriptLogger::report_startup_failure(
-        &info.initial_script_state.script_to_constellation_sender,
-        info.initial_script_state.id,
-        super::PAYLOAD_INSPECTED.into(),
-    );
+    if let Some(net_traits::CoreResourceMsg::Fetch(
+        _,
+        net_traits::FetchChannels::ResponseMsg(callback),
+    )) = callback
+    {
+        // SAFETY: receipt cleanup has left the claimed handle under typed Rust ownership.
+        assert!(unsafe { check_ipc_callback_drop(false) });
+        drop(callback);
+        // SAFETY: the typed callback was the final owner of the recorded handle.
+        assert!(unsafe { check_ipc_callback_drop(true) });
+    }
+    if let Some((sender, id)) = failure {
+        assert_eq!(
+            code,
+            match fault.as_str() {
+                "launch" => 7,
+                "claimed" => 0,
+                _ => 254,
+            }
+        );
+        assert!(!transferred);
+        servo_constellation::FromScriptLogger::report_startup_failure(
+            &sender,
+            id,
+            super::PAYLOAD_INSPECTED.into(),
+        );
+        eprintln!(
+            "startup_graph_fetch_fault={fault} sandboxed={sandboxed} transfer_stopped=true cleanup=true"
+        );
+        return;
+    }
+    assert_eq!(code, 0);
+    assert!(transferred);
     eprintln!("startup_graph_parent=verified sandboxed={sandboxed} trusted_proxy=true");
 }
 

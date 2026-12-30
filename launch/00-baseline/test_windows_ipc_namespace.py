@@ -1,12 +1,29 @@
 from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import Mock, call, patch
 
-from windows_ipc_namespace import exercise
+from windows_ipc_namespace import exercise, prepare_ipc_package
 
 
 class ExerciseTests(unittest.TestCase):
+    def test_partial_frame_hooks_preserve_shutdown_repair(self):
+        source = Path(__file__).resolve().parents[2] / "servo/third_party/ipc-channel"
+        backend = Path("src/platform/windows/mod.rs")
+        original = (source / backend).read_text(encoding="utf-8")
+        start = original.index("    fn issue_async_cancel(")
+        end = original.index("    fn start_read(", start)
+        with tempfile.TemporaryDirectory() as folder:
+            package = Path(folder) / "ipc-channel"
+            prepare_ipc_package(source, package, True, True)
+            patched = (package / backend).read_text(encoding="utf-8")
+        self.assertIn(original[start:end], patched)
+        for hook in ("observe_ipc_pending_read", "observe_ipc_read_completion", "start_ipc_partial_write"):
+            self.assertEqual(patched.count("fn " + hook + "("), 1)
+        self.assertIn("&full_message[..4]", patched)
+        self.assertIn("ERROR_OPERATION_ABORTED.to_hresult()", patched)
+
     def test_mode_budget_and_exit_status(self):
         exe = Path("fixture") / "probe.exe"
         marker = exe.with_name("private.txt")

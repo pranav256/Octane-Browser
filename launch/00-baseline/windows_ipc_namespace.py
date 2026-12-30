@@ -58,6 +58,26 @@ def prepare_ipc_package(source: Path, package: Path, inherited: bool, brokered: 
             raise ValueError("Expected exactly one pinned sender connect entry")
         modified = modified.replace(entry, entry + hook.replace("\n", newline.decode()).encode())
         if brokered:
+            entry = b"        assert!(data.len() <= u32::MAX as usize);"
+            hook = '''
+        extern "C" { fn capture_ipc_destination(pipe: usize) -> bool; }
+        if !unsafe { capture_ipc_destination(self.handle.as_raw().0 as usize) } {
+            return Err(WinError::from_thread().into());
+        }
+'''
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned sender size assertion")
+            modified = modified.replace(entry, entry + hook.replace("\n", newline.decode()).encode())
+            entry = b'            "receive_message is only valid before this OsIpcReceiver was added to a Set"' + newline + b"        );"
+            hook = '''
+        extern "C" { fn bind_ipc_runtime_receiver(receiver: usize) -> bool; }
+        if !unsafe { bind_ipc_runtime_receiver(reader.handle.as_raw().0 as usize) } {
+            return Err(WinError::from_thread().into());
+        }
+'''
+            if modified.count(entry) != 1:
+                raise ValueError("Expected one pinned ordinary receive assertion")
+            modified = modified.replace(entry, entry + hook.replace("\n", newline.decode()).encode())
             entry = b"            let raw_handle = OpenProcess(PROCESS_DUP_HANDLE, false, server_pid)?;"
             hook = '''            extern "C" { fn ipc_export_target(pipe: usize, parent: u32) -> bool; }
             if ipc_export_target(self.handle.as_raw().0 as usize, server_pid) {
@@ -95,12 +115,37 @@ def prepare_ipc_package(source: Path, package: Path, inherited: bool, brokered: 
                 ("        WinHandle { handle }", "        WinHandle { handle, remote: false }", 1),
                 ("        WinHandle::new(self.take_raw())",
                  "        WinHandle { handle: self.take_raw(), remote: self.remote }", 1),
+                ("                    if err == ERROR_IO_PENDING.to_hresult() {\n                        Ok(())",
+                 '''                    if err == ERROR_IO_PENDING.to_hresult() {
+                        extern "C" { fn observe_ipc_pending_read(receiver: usize, overlapped: usize, buffered: usize); }
+                        let pending = self.r#async.as_ref().unwrap().alias();
+                        observe_ipc_pending_read(pending.handle.as_raw().0 as usize,
+                            std::ptr::addr_of!(pending.ov.0.deref().0) as usize, buf_len);
+                        Ok(())''', 1),
+                ("        self.read_buf = async_data.buf;\n\n        match io_result {",
+                 '''        self.read_buf = async_data.buf;
+        extern "C" { fn observe_ipc_read_completion(receiver: usize, overlapped: usize, aborted: bool); }
+        observe_ipc_read_completion(self.handle.as_raw().0 as usize,
+            std::ptr::addr_of!(ov.0.deref().0) as usize,
+            io_result.as_ref().err().is_some_and(|error|
+                error.code() == windows::Win32::Foundation::ERROR_OPERATION_ABORTED.to_hresult()));
+
+        match io_result {''', 1),
+                ("            write_buf(&self.handle, &full_message, AtomicMode::Atomic)?;\n        }",
+                 '''            extern "C" { fn start_ipc_partial_write(pipe: usize) -> bool; }
+            if unsafe { start_ipc_partial_write(self.handle.as_raw().0 as usize) } {
+                write_buf(&self.handle, &full_message[..4], AtomicMode::Atomic)?;
+                thread::sleep(Duration::from_secs(6));
+                return Err(WinIpcError::ChannelClosed);
+            }
+            write_buf(&self.handle, &full_message, AtomicMode::Atomic)?;
+        }''', 1),
             ]
             for old_text, new_text, count in edits:
                 old_text = old_text.replace("\n", newline.decode()).encode()
                 new_text = new_text.replace("\n", newline.decode()).encode()
                 if modified.count(old_text) != count:
-                    raise ValueError("Expected pinned handle ownership representation")
+                    raise ValueError("Expected pinned Windows backend hook")
                 modified = modified.replace(old_text, new_text)
             entry = b"        let receiver = self.receiver;"
             hook = '''        extern "C" { fn bind_ipc_receipt(receiver: usize) -> bool; }
