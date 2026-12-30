@@ -497,9 +497,21 @@ extern "C" void initialize_ipc_export(uintptr_t input, uintptr_t output, DWORD p
 extern "C" bool ipc_export_target(uintptr_t pipe, DWORD parent)
 {
     const HANDLE handle = reinterpret_cast<HANDLE>(pipe);
-    return requests && parent == parent_pid &&
-           ((inherited && handle == inherited) ||
-            (runtime_alias && handle == runtime_destination && CompareObjectHandles(handle, runtime_alias)));
+    if (!requests || parent != parent_pid || !handle || handle == INVALID_HANDLE_VALUE)
+        return false;
+    if (inherited && handle == inherited)
+        return true;
+    if (!runtime_alias || handle == runtime_alias || handle == retired_bootstrap)
+        return false;
+    // Strict Windows handle validation can raise for the closed-sender refusal case.
+    __try
+    {
+        return CompareObjectHandles(handle, runtime_alias) != FALSE;
+    }
+    __except (GetExceptionCode() == EXCEPTION_INVALID_HANDLE ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH)
+    {
+        return false;
+    }
 }
 
 extern "C" bool arm_ipc_destination()
@@ -550,9 +562,21 @@ extern "C" bool check_ipc_destination()
         !ipc_export_target(reinterpret_cast<uintptr_t>(runtime_destination), parent_pid + 1) &&
         !ipc_export_target(reinterpret_cast<uintptr_t>(event), parent_pid) &&
         !arm_ipc_destination();
+    HANDLE clone = nullptr;
+    const bool cloned = runtime_alias && DuplicateHandle(GetCurrentProcess(), runtime_alias,
+        GetCurrentProcess(), &clone, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    const bool admitted = cloned && ipc_export_target(reinterpret_cast<uintptr_t>(clone), parent_pid) &&
+        !ipc_export_target(reinterpret_cast<uintptr_t>(clone), parent_pid + 1);
+    const bool clone_closed = cloned && CloseHandle(clone);
+    const bool revoked = clone_closed && !ipc_export_target(reinterpret_cast<uintptr_t>(clone), parent_pid);
     const bool closed = CloseHandle(event) != 0;
-    std::printf("broker_runtime_destination_refusals=6 verified=%d\n", valid && closed);
-    return valid && closed;
+    const bool verified = valid && admitted && revoked && closed;
+    if (!verified)
+        std::printf("broker_runtime_sender_failure valid=%d cloned=%d admitted=%d closed=%d revoked=%d retired_reuse=%d error=%lu\n",
+                    valid, cloned, admitted, clone_closed, revoked, clone == retired_bootstrap, GetLastError());
+    std::printf("broker_runtime_destination_refusals=6 verified=%d\n", verified);
+    std::printf("broker_runtime_cloned_sender=%d closed_sender_refused=%d\n", admitted, revoked);
+    return verified;
 }
 
 extern "C" uintptr_t await_ipc_runtime_receipt(uintptr_t bootstrap, DWORD timeout_ms)
@@ -925,6 +949,9 @@ static bool verify_ipc_round(HANDLE child, HANDLE input, HANDLE output, ULONGLON
                 const bool connected = PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr) != 0;
                 std::printf("broker_runtime_receive_failed deadline_expired=%d child_running=%d controls_open=%d\n",
                             GetTickCount64() >= deadline, WaitForSingleObject(child, 0) == WAIT_TIMEOUT, connected);
+                DWORD status = STILL_ACTIVE;
+                if (GetExitCodeProcess(child, &status) && status != STILL_ACTIVE)
+                    std::printf("broker_runtime_child_exit=0x%08lX\n", status);
             }
             return false;
         }
