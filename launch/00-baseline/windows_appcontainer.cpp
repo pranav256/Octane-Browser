@@ -370,7 +370,8 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         if (resumed && std::wcsncmp(endpoint, L"brokered-", 9) == 0 &&
             !verify_ipc_export(child.hProcess, reply, output, deadline,
                                std::wcsncmp(endpoint, L"brokered-combined ", 18) == 0 ? 4u : 1u,
-                               std::wcsncmp(endpoint, L"brokered-fetch ", 15) == 0))
+                               std::wcsncmp(endpoint, L"brokered-fetch ", 15) == 0 ||
+                               std::wcsncmp(endpoint, L"brokered-document ", 18) == 0))
             resumed = false;
 #endif
         DWORD total = 0;

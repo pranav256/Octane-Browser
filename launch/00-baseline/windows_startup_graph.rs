@@ -66,6 +66,8 @@ pub fn run(args: &[String]) -> bool {
                 | "--execute-sandbox"
                 | "--execute-provider-control"
                 | "--execute-provider-sandbox"
+                | "--document-control"
+                | "--document-sandbox"
                 | "--fetch-control"
                 | "--fetch-sandbox"
                 | "--namespace-provider-control"
@@ -77,7 +79,8 @@ pub fn run(args: &[String]) -> bool {
         )
     {
         let sandboxed = mode.ends_with("-sandbox");
-        let execute = mode.starts_with("--execute-");
+        let document = mode.starts_with("--document-");
+        let execute = document || mode.starts_with("--execute-");
         let fetch = mode.starts_with("--fetch-");
         let fetch_fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
         assert!(matches!(
@@ -105,6 +108,8 @@ pub fn run(args: &[String]) -> bool {
                 });
         let mode = if fetch {
             format!("payload-graph-fetch-{token_mode}-notify")
+        } else if document {
+            format!("payload-graph-document-{token_mode}")
         } else if execute && provider.is_some() {
             format!("payload-graph-execute-provider-{token_mode}")
         } else if let Some(fault) = fault {
@@ -231,8 +236,17 @@ pub fn run(args: &[String]) -> bool {
             usize::from(!execute)
         );
         if execute {
-            assert!(stderr.contains("result:40"));
+            assert!(stderr.contains(if document {
+                "document:ready"
+            } else {
+                "result:40"
+            }));
             assert!(stderr.contains("startup_graph_execution=completed"));
+        }
+        if document {
+            assert!(stderr.contains("startup_graph_document_fetch=forwarded"));
+            assert!(stderr.contains("startup_graph_document_request_refusals=15 verified=true"));
+            assert!(stderr.contains("startup_graph_navigation_relay=joined"));
         }
         if namespace {
             assert!(stderr.contains(&format!(
@@ -293,9 +307,9 @@ pub fn run(args: &[String]) -> bool {
         )));
         assert!(stdout.contains(&format!(
             "broker_exports_verified=1 rejected={}",
-            if fetch { 16 } else { 13 }
+            if fetch || document { 16 } else { 13 }
         )));
-        if fetch {
+        if fetch || document {
             assert!(stdout.contains("broker_exports_verified=1 rejected=13"));
             assert_eq!(
                 stdout
@@ -306,8 +320,11 @@ pub fn run(args: &[String]) -> bool {
             assert!(stdout.contains("receiver_bound=true"));
             assert!(stdout.contains("broker_cross_phase_replay_refused=1"));
             assert!(stdout.contains("broker_runtime_destination_refusals=6 verified=1"));
-            assert!(stderr.contains("startup_graph_fetch_request_refusals=4 verified=true"));
-            assert!(stderr.contains("startup_graph_fetch=sent_after_delivery"));
+            assert!(stdout.contains("broker_runtime_cloned_sender=1 closed_sender_refused=1"));
+            if fetch {
+                assert!(stderr.contains("startup_graph_fetch_request_refusals=4 verified=true"));
+                assert!(stderr.contains("startup_graph_fetch=sent_after_delivery"));
+            }
             assert!(stdout.contains("broker_callback_server_end_refused=1"));
             assert!(stdout.contains("broker_callback_mapping_refused=1"));
             assert!(stdout.contains("server_end=0 verified=true"));
@@ -342,6 +359,7 @@ pub fn run(args: &[String]) -> bool {
             | "brokered-fetch"
             | "brokered-namespace"
             | "brokered-execute"
+            | "brokered-document"
             | "brokered-provider-ok"
             | "brokered-provider-execute"
             | "brokered-provider-missing"
@@ -385,7 +403,24 @@ pub fn run(args: &[String]) -> bool {
     if let Some(fault) = provider {
         check_namespace_provider(args, info, fault, sandboxed);
     }
-    if args[5] == "brokered-execute" || provider == Some("execute") {
+    if args[5] == "brokered-document" {
+        // SAFETY: graph delivery is acknowledged before registering this exact resource endpoint.
+        unsafe {
+            assert!(finish_ipc_bootstrap(sandboxed));
+            assert!(check_ipc_runtime_refusals());
+            assert!(arm_ipc_destination());
+        }
+        info.initial_script_state
+            .resource_threads
+            .core_thread
+            .send(net_traits::CoreResourceMsg::Cancel(Vec::new()))
+            .unwrap();
+        // SAFETY: the handleless registration captured and retained the resource sender identity.
+        assert!(unsafe { check_ipc_destination() });
+    }
+    if matches!(args[5].as_str(), "brokered-execute" | "brokered-document")
+        || provider == Some("execute")
+    {
         eprintln!("startup_graph_execution=starting sandboxed={sandboxed}");
         let (server, token) =
             ipc_channel::ipc::IpcOneShotServer::<ipc_channel::ipc::IpcSender<Content>>::new()
@@ -669,16 +704,239 @@ fn check_fetch_requests() {
     eprintln!("startup_graph_fetch_request_refusals=4 verified=true");
 }
 
-fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
+fn document_fetch_request(
+    info: &script_traits::NewPipelineInfo,
+) -> net_traits::request::RequestBuilder {
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::{
+        CredentialsMode, InsecureRequestsPolicy, Origin, RedirectMode, RequestBuilder,
+        RequestClient, RequestMode,
+    };
+    use servo_constellation_traits::LoadOrigin;
+    use servo_url::ImmutableOrigin;
+
+    let load = &info.load_data;
+    assert!(load.data.is_none());
+    // shortcut: the fixed document has no navigation upgrade entries, canonicalize sets before expanding it.
+    assert!(load.inherited_upgrade_insecure_navigations_set.is_empty());
+    let client = RequestClient {
+        preloaded_resources: Default::default(),
+        policy_container: load.policy_container.clone().unwrap_or_default(),
+        origin: Origin::Origin(match &load.load_origin {
+            LoadOrigin::Script(origin) => origin.immutable().clone(),
+            _ => ImmutableOrigin::new_opaque(),
+        }),
+        is_nested_browsing_context: info.parent_info.is_some(),
+        insecure_requests_policy: load
+            .inherited_insecure_requests_policy
+            .unwrap_or(InsecureRequestsPolicy::DoNotUpgrade),
+        upgrade_insecure_navigations_set: load.inherited_upgrade_insecure_navigations_set.clone(),
+        has_trustworthy_ancestor_origin: load.has_trustworthy_ancestor_origin,
+        network_partition_key: None,
+    };
+    let url = UrlWithBlobClaim::from_url_without_having_claimed_blob(load.url.clone());
+    let mut request = RequestBuilder::new(
+        Some(info.webview_state.id),
+        url.clone(),
+        load.referrer.clone(),
+    )
+    .method(load.method.clone())
+    .destination(load.destination)
+    .mode(RequestMode::Navigate)
+    .credentials_mode(CredentialsMode::Include)
+    .use_url_credentials(true)
+    .pipeline_id(Some(info.new_pipeline_id))
+    .referrer_policy(load.referrer_policy)
+    .policy_container(load.policy_container.clone().unwrap_or_default())
+    .headers(load.headers.clone())
+    .redirect_mode(RedirectMode::Manual)
+    .crash(load.crash.clone())
+    .client(client)
+    .user_activation(load.has_transient_activation)
+    .url_list(vec![url]);
+    request.reload_navigation = load.reload_navigation;
+    request.history_navigation = load.history_navigation;
+    if !request.headers.contains_key("accept") {
+        request
+            .headers
+            .insert("accept", net_traits::DOCUMENT_ACCEPT_HEADER_VALUE);
+    }
+    net_traits::set_default_accept_language(&mut request.headers);
+    request
+}
+
+fn valid_document_request(
+    message: &net_traits::CoreResourceMsg,
+    expected: &net_traits::request::RequestBuilder,
+    opaque: bool,
+) -> bool {
+    let net_traits::CoreResourceMsg::Fetch(request, net_traits::FetchChannels::ResponseMsg(_)) =
+        message
+    else {
+        return false;
+    };
+    // Body and Blob token serialization can perform IPC before the comparison.
+    if request.body.is_some()
+        || request.url.token().is_some()
+        || request.url_list.iter().any(|url| url.token().is_some())
+        || request
+            .client
+            .as_ref()
+            .is_none_or(|client| !client.preloaded_resources.is_empty())
+    {
+        return false;
+    }
+    let mut expected = expected.clone();
+    expected.id = request.id;
+    let mut expected = serde_json::to_value(expected).unwrap();
+    let Ok(received) = serde_json::to_value(request) else {
+        return false;
+    };
+    if opaque {
+        // Only the fresh opaque identity varies. Its security flags must still match.
+        let path = "/client/origin/Origin/Opaque/id";
+        let (Some(expected_id), Some(received_id)) =
+            (expected.pointer_mut(path), received.pointer(path))
+        else {
+            return false;
+        };
+        *expected_id = received_id.clone();
+    }
+    received == expected
+}
+
+fn check_document_requests(expected: &net_traits::request::RequestBuilder, opaque: bool) {
+    use net_traits::blob_url_store::{BlobResolver, UrlWithBlobClaim};
+    use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
+    use net_traits::request::{BodySource, Origin, PreloadId, PreloadKey, RequestBody};
+    use net_traits::{CoreResourceMsg, FetchChannels, ResourceThreads};
+    use servo_base::generic_channel::{self, GenericCallback};
+
+    let callback = || GenericCallback::<net_traits::FetchResponseMsg>::new(|_| {}).unwrap();
+    let valid = |request| {
+        valid_document_request(
+            &CoreResourceMsg::Fetch(request, FetchChannels::ResponseMsg(callback())),
+            expected,
+            opaque,
+        )
+    };
+    assert_eq!(expected.headers["accept-language"], "en-US");
+    assert!(valid(expected.clone()));
+    assert!(opaque);
+    let value = serde_json::to_value(expected).unwrap();
+    for (path, replacement) in [
+        ("/credentials_mode", serde_json::json!("Omit")),
+        ("/redirect_mode", serde_json::json!("Follow")),
+        ("/pipeline_id", serde_json::Value::Null),
+        ("/mode", serde_json::json!("NoCors")),
+        (
+            "/origin",
+            serde_json::to_value(Origin::Origin(expected.url.origin())).unwrap(),
+        ),
+        ("/client", serde_json::Value::Null),
+        (
+            "/client/origin/Origin/Opaque/is_for_data_worker_from_secure_context",
+            serde_json::json!(true),
+        ),
+        (
+            "/client/origin/Origin/Opaque/is_file_origin",
+            serde_json::json!(true),
+        ),
+    ] {
+        let mut altered = value.clone();
+        *altered.pointer_mut(path).unwrap() = replacement;
+        assert!(
+            !valid(serde_json::from_value(altered).unwrap()),
+            "Accepted altered {path}"
+        );
+    }
+    let mut altered = expected.clone();
+    altered.client.as_mut().unwrap().origin =
+        Origin::Origin(servo_url::ImmutableOrigin::new_opaque());
+    assert!(valid(altered.clone()));
+    assert!(!valid_document_request(
+        &CoreResourceMsg::Fetch(altered, FetchChannels::ResponseMsg(callback())),
+        expected,
+        false
+    ));
+    let mut altered = expected.clone();
+    let (body, _body_requests) = ipc_channel::ipc::channel().unwrap();
+    altered.body = Some(RequestBody::new(body, BodySource::Null, None));
+    assert!(!valid(altered));
+    let mut altered = expected.clone();
+    altered
+        .client
+        .as_mut()
+        .unwrap()
+        .preloaded_resources
+        .insert(PreloadKey::new(expected), PreloadId::default());
+    assert!(!valid(altered));
+    let (sender, requests) = generic_channel::channel().unwrap();
+    let resources = ResourceThreads::new(sender.clone());
+    let manager = std::thread::spawn(move || {
+        let CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(_, reply)) =
+            requests.recv().unwrap()
+        else {
+            panic!("Expected a fixture Blob token request");
+        };
+        reply
+            .send(GetTokenForFileReply {
+                token: Some(PreloadId::default().0),
+                revoke_sender: sender.clone(),
+                refresh_sender: sender,
+            })
+            .unwrap();
+    });
+    let url = servo::ServoUrl::parse(&format!(
+        "blob:https://example.invalid/{}",
+        PreloadId::default().0
+    ))
+    .unwrap();
+    let resolver = BlobResolver {
+        origin: url.origin(),
+        resource_threads: &resources,
+    };
+    let token = resolver.acquire_blob_token_for(&url).unwrap();
+    manager.join().unwrap();
+    for in_list in [false, true] {
+        let mut altered = expected.clone();
+        let url = UrlWithBlobClaim::new(url.clone(), Some(token.clone()));
+        if in_list {
+            altered.url_list.push(url);
+        } else {
+            altered.url = url;
+        }
+        assert!(!valid(altered));
+    }
+    assert!(!valid_document_request(
+        &CoreResourceMsg::Fetch(expected.clone(), FetchChannels::Prefetch),
+        expected,
+        opaque
+    ));
+    assert!(!valid_document_request(
+        &CoreResourceMsg::Cancel(Vec::new()),
+        expected,
+        opaque
+    ));
+    eprintln!("startup_graph_document_request_refusals=15 verified=true");
+}
+
+fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool) {
     use ipc_channel::ipc::IpcOneShotServer;
     use std::time::{Duration, Instant};
 
     servo::opts::initialize_options(content.opts());
-    check_fetch_requests();
+    if document {
+        servo::prefs::set(content.prefs().clone());
+    }
+    if !document {
+        check_fetch_requests();
+    }
     let Content::ScriptEventLoop(info) = &mut content else {
         panic!("Expected script graph")
     };
     let fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+    assert!(!document || fault.is_empty());
     let failure = (!fault.is_empty()).then(|| {
         (
             info.initial_script_state
@@ -694,6 +952,47 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
         &mut info.initial_script_state.resource_threads.core_thread,
         relay,
     );
+    let (trusted, navigation) = if document {
+        use script_traits::ScriptThreadMessage;
+        use servo_base::generic_channel::{self, TryReceiveError};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (sender, receiver) = generic_channel::channel().unwrap();
+        let browser = std::mem::replace(
+            &mut info.initial_script_state.constellation_to_script_receiver,
+            receiver,
+        );
+        let (expected, trusted) = std::sync::mpsc::channel();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let navigation = std::thread::spawn(move || {
+            let mut captured = false;
+            while !stopped.load(Ordering::Acquire) {
+                match browser.try_recv_timeout(Duration::from_millis(20)) {
+                    Ok(message) => {
+                        if !captured && let ScriptThreadMessage::SpawnPipeline(info) = &message {
+                            let opaque = !matches!(
+                                info.load_data.load_origin,
+                                servo_constellation_traits::LoadOrigin::Script(_)
+                            );
+                            expected
+                                .send((document_fetch_request(info), opaque))
+                                .unwrap();
+                            captured = true;
+                        }
+                        if sender.send(message).is_err() {
+                            break;
+                        }
+                    }
+                    Err(TryReceiveError::Empty) => (),
+                    Err(TryReceiveError::ReceiveError(_)) => break,
+                }
+            }
+        });
+        (Some(trusted), Some((stop, navigation)))
+    } else {
+        (None, None)
+    };
     let (server, name) = IpcOneShotServer::<ipc_channel::ipc::IpcSender<Delivery>>::new().unwrap();
     // SAFETY: only one bootstrap sender is admitted before the graph is delivered.
     let receipt = unsafe { begin_ipc_receipt(1) };
@@ -723,7 +1022,15 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
             expect_ipc_receipt(runtime);
             assert!(arm_ipc_runtime_receiver());
         }
-        let message = messages.try_recv_timeout(Duration::from_secs(3));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut message =
+            messages.try_recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        if document {
+            assert!(
+                matches!(&message, Ok(net_traits::CoreResourceMsg::Cancel(ids)) if ids.is_empty())
+            );
+            message = messages.try_recv_timeout(deadline.saturating_duration_since(Instant::now()));
+        }
         if partial_frame {
             // SAFETY: the completion hook has observed this receipt's aborted kernel read.
             assert!(unsafe { observe_ipc_receive_return(runtime, message.is_err()) });
@@ -733,14 +1040,28 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
         let Ok(message) = message else {
             return (false, None);
         };
-        assert!(
-            valid_fetch_request(&message),
-            "Altered runtime fetch request"
-        );
+        if let Some(trusted) = trusted {
+            let (expected, opaque) = trusted
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            check_document_requests(&expected, opaque);
+            assert!(
+                valid_document_request(&message, &expected, opaque),
+                "Altered document fetch request"
+            );
+        } else {
+            assert!(
+                valid_fetch_request(&message),
+                "Altered runtime fetch request"
+            );
+        }
         if hold_callback {
             return (false, Some(message));
         }
         resource.send(message).unwrap();
+        if document {
+            eprintln!("startup_graph_document_fetch=forwarded");
+        }
         (true, None)
     });
     let marker = wide(&std::env::var("OCTANE_GRAPH_MARKER").unwrap());
@@ -749,7 +1070,11 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
     } else {
         name
     });
-    let mode = wide("brokered-fetch");
+    let mode = wide(if document {
+        "brokered-document"
+    } else {
+        "brokered-fetch"
+    });
     // SAFETY: borrowed buffers remain alive through the bounded child lifetime.
     let code =
         unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) };
@@ -766,6 +1091,11 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
         std::thread::sleep(Duration::from_millis(1));
     }
     let (transferred, callback) = transfer.join().unwrap();
+    if let Some((stop, navigation)) = navigation {
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        navigation.join().unwrap();
+        eprintln!("startup_graph_navigation_relay=joined");
+    }
     drop(retained_sender);
     if fault == "partial-timeout" {
         // SAFETY: the receiving thread has returned after cleanup-loop cancellation.
@@ -948,8 +1278,9 @@ pub fn forward(token: String, mode: &str) {
     let (sender, receiver) = ipc::channel::<Content>().unwrap();
     IpcSender::connect(token).unwrap().send(sender).unwrap();
     let mut content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
-    if mode.starts_with("payload-graph-fetch-") {
-        forward_fetch_callback(content, sandboxed);
+    let document = mode.starts_with("payload-graph-document-");
+    if mode.starts_with("payload-graph-fetch-") || document {
+        forward_fetch_callback(content, sandboxed, document);
         return;
     }
     let provider = mode

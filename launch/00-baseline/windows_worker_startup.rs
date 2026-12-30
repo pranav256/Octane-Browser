@@ -143,7 +143,8 @@ impl WebViewDelegate for Startup {
     fn notify_crashed(&self, view: WebView, reason: String, _: Option<String>) {
         let mode = std::env::var(MODE).unwrap();
         assert!(
-            !mode.starts_with("payload-graph-execute-"),
+            !mode.starts_with("payload-graph-execute-")
+                && !mode.starts_with("payload-graph-document-"),
             "graph execution failed: {reason}"
         );
         if mode == "payload-inspect-notify" || mode.starts_with("payload-graph-") {
@@ -160,6 +161,9 @@ impl WebViewDelegate for Startup {
         eprintln!("delegate crash {:?}: {reason}", view.id());
     }
 }
+
+const DOCUMENT_PAGE: &str =
+    "data:text/html,<title>waiting</title><script>document.title='document:ready'</script>";
 
 const PAGE: &str = r#"data:text/html,<title>waiting</title><script>
 const source = new Blob(['onmessage = e => postMessage(e.data * 2)'], {type:'text/javascript'});
@@ -612,6 +616,9 @@ fn run_page() {
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
     let mut preferences = servo::Preferences::default();
+    if mode.starts_with("payload-graph-document-") {
+        preferences.intl_locale_override = "en-US".into();
+    }
     if mode.starts_with("payload-") {
         // Force fragmented IPC rather than letting the entire message fit in the pipe.
         preferences.dom_testbinding_preference_value_string_test = "x".repeat(256 * 1024);
@@ -630,7 +637,10 @@ fn run_page() {
         return;
     }
     let startup = Rc::new(Startup::default());
-    let mut url = Url::parse(if mode.starts_with("shared-") {
+    let document = mode.starts_with("payload-graph-document-");
+    let mut url = Url::parse(if document {
+        DOCUMENT_PAGE
+    } else if mode.starts_with("shared-") {
         SHARED_PAGE
     } else {
         PAGE
@@ -666,7 +676,11 @@ fn run_page() {
             eprintln!("{error}");
             return;
         }
-        if title.as_deref() == Some("result:40") {
+        if document && title.as_deref() == Some("document:ready") {
+            eprintln!("document:ready");
+            return;
+        }
+        if !document && title.as_deref() == Some("result:40") {
             assert!(!expects_worker_error(&mode));
             eprintln!("result:40");
             return;
