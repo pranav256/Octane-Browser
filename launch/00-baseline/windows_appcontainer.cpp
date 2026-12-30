@@ -387,7 +387,8 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
 #else
             wait = remaining ? WaitForSingleObject(child.hProcess, remaining) : WAIT_TIMEOUT;
 #endif
-        if (wait == WAIT_OBJECT_0)
+        bool reaped = wait == WAIT_OBJECT_0;
+        if (reaped)
         {
             if (!GetExitCodeProcess(child.hProcess, &code))
                 code = 255;
@@ -398,8 +399,12 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
                 std::printf("child_resumed=%d wait_result=%lu\n", resumed, wait);
             TerminateProcess(child.hProcess, 255);
             const DWORD cleanup = WaitForSingleObject(child.hProcess, 5000);
+            reaped = cleanup == WAIT_OBJECT_0;
+            if (!reaped)
+                std::printf("child_reap_failed=%lu error=%lu\n", cleanup,
+                            cleanup == WAIT_FAILED ? GetLastError() : 0);
             // A failure before the deliberate 128 KiB prefix is not the injected fault.
-            if (!wait_for_exit && cleanup == WAIT_OBJECT_0 && (!fault || total == 128 * 1024))
+            if (!wait_for_exit && reaped && (!fault || total == 128 * 1024))
                 code = static_cast<DWORD>(frames);
         }
         DWORD available = 0, received = 0, response = 0;
@@ -427,6 +432,9 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         }
         else if (paint && code == 0)
             std::printf("parent_frames_verified=2 bytes=%lu elapsed_ms=%llu\n", total, GetTickCount64() - start);
+        if (!reaped)
+            code = 251;
+        std::printf("child_reaped=%d\n", reaped);
         std::printf("container_expected=%d container_observed=%lu token_measured=%d child_exit=%lu\n", sandboxed,
                     is_container, measured, code);
         CloseHandle(child.hThread);

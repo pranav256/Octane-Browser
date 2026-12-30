@@ -224,18 +224,37 @@ extern "C" uintptr_t launch_ipc_receipt(uintptr_t bootstrap)
     return owns_ipc_receipt(bootstrap) ? transaction.id : 0;
 }
 
+static bool cancel_partial_read()
+{
+    DWORD bytes = 0;
+    if (GetOverlappedResult(transaction.receiver_alias, transaction.partial_read, &bytes, FALSE) ||
+        GetLastError() != ERROR_IO_INCOMPLETE ||
+        !CancelIoEx(transaction.receiver_alias, transaction.partial_read))
+        return false;
+    transaction.partial_cancelled = true;
+    std::printf("broker_partial_cancel receipt=%llu pending=true exact_operation=true\n",
+                static_cast<unsigned long long>(transaction.id));
+    return true;
+}
+
 extern "C" bool cancel_ipc_receipt(uintptr_t bootstrap)
 {
     TransactionLock guard;
     if (!owns_ipc_receipt(bootstrap))
         return false;
+    if (fetch_fault("partial-timeout") && transaction.partial_read && !transaction.partial_cancelled)
+    {
+        const bool cancelled = cancel_partial_read();
+        std::printf("broker_partial_cleanup_cancel=%d\n", cancelled);
+        return cancelled;
+    }
     return !transaction.receiver_alias || CancelIoEx(transaction.receiver_alias, nullptr) ||
            GetLastError() == ERROR_NOT_FOUND;
 }
 
 extern "C" void observe_ipc_pending_read(uintptr_t receiver, uintptr_t overlapped, size_t buffered)
 {
-    if (!expected_receipt || buffered != 4 || !fetch_fault("partial"))
+    if (!expected_receipt || buffered != 4 || !(fetch_fault("partial") || fetch_fault("partial-timeout")))
         return;
     TransactionLock guard;
     if (expected_receipt != runtime_receipt)
@@ -258,6 +277,10 @@ extern "C" void observe_ipc_read_completion(uintptr_t receiver, uintptr_t overla
     TransactionLock guard;
     if (!transaction.partial_read || expected_receipt != runtime_receipt)
         return;
+    std::printf("broker_partial_completion receipt=%llu aborted=%s cancelled=%s\n",
+                static_cast<unsigned long long>(transaction.id), aborted ? "true" : "false",
+                transaction.partial_cancelled ? "true" : "false");
+    std::fflush(stdout);
     assert(transaction.active && transaction.id == expected_receipt &&
            transaction.receiver == reinterpret_cast<HANDLE>(receiver) &&
            transaction.receiver_thread == GetCurrentThreadId() &&
@@ -265,8 +288,6 @@ extern "C" void observe_ipc_read_completion(uintptr_t receiver, uintptr_t overla
            transaction.partial_cancelled && aborted);
     transaction.partial_read = nullptr;
     transaction.partial_completed = true;
-    std::printf("broker_partial_completion receipt=%llu aborted=true\n",
-                static_cast<unsigned long long>(transaction.id));
 }
 
 extern "C" bool observe_ipc_receive_return(uintptr_t receipt, bool failed)
@@ -285,7 +306,9 @@ extern "C" bool observe_ipc_receive_return(uintptr_t receipt, bool failed)
 extern "C" bool check_ipc_partial_cancel(uintptr_t bootstrap)
 {
     TransactionLock guard;
-    return owns_ipc_receipt(bootstrap) && transaction.partial_verified &&
+    const bool completed = transaction.partial_cancelled && transaction.partial_completed && transaction.partial_returned;
+    return owns_ipc_receipt(bootstrap) &&
+           (transaction.partial_verified || (fetch_fault("partial-timeout") && completed)) &&
            transaction.accepted == 1 && !transaction.claimed;
 }
 
@@ -676,7 +699,7 @@ extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options)
     char fault[16]{};
     const DWORD fault_length = GetEnvironmentVariableA("OCTANE_FETCH_FAULT", fault, sizeof(fault));
     if (options == 3 && runtime_alias && fault_length && fault_length < sizeof(fault) &&
-        std::strcmp(fault, "partial") == 0)
+        (std::strcmp(fault, "partial") == 0 || std::strcmp(fault, "partial-timeout") == 0))
         partial_write = true;
     if (options == 3 && runtime_alias && fault_length && fault_length < sizeof(fault) &&
         (std::strcmp(fault, "disconnect") == 0 || std::strcmp(fault, "timeout") == 0))
@@ -702,7 +725,8 @@ extern "C" bool start_ipc_partial_write(uintptr_t pipe)
     DWORD flags = 0;
     assert(runtime_alias && CompareObjectHandles(runtime_alias, reinterpret_cast<HANDLE>(pipe)) &&
            GetHandleInformation(requests, &flags) && GetHandleInformation(replies, &flags));
-    std::printf("broker_callback_fault=partial operation=3 accepted=true controls_open=true\n");
+    std::printf("broker_callback_fault=%s operation=3 accepted=true controls_open=true\n",
+                fetch_fault("partial-timeout") ? "partial-timeout" : "partial");
     std::fflush(stdout);
     return true;
 }
@@ -861,14 +885,8 @@ static bool verify_partial_cancel(HANDLE child, HANDLE input, HANDLE output, ULO
                 return false;
             if (transaction.partial_read && !transaction.partial_cancelled)
             {
-                DWORD bytes = 0;
-                if (GetOverlappedResult(transaction.receiver_alias, transaction.partial_read, &bytes, FALSE) ||
-                    GetLastError() != ERROR_IO_INCOMPLETE ||
-                    !CancelIoEx(transaction.receiver_alias, transaction.partial_read))
+                if (!cancel_partial_read())
                     return false;
-                transaction.partial_cancelled = true;
-                std::printf("broker_partial_cancel receipt=%llu pending=true exact_operation=true child_running=true controls_open=true\n",
-                            static_cast<unsigned long long>(id));
             }
             if (transaction.partial_cancelled && transaction.partial_completed && transaction.partial_returned)
             {

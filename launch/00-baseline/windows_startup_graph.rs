@@ -82,7 +82,13 @@ pub fn run(args: &[String]) -> bool {
         let fetch_fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
         assert!(matches!(
             fetch_fault.as_str(),
-            "" | "launch" | "late" | "disconnect" | "timeout" | "claimed" | "partial"
+            "" | "launch"
+                | "late"
+                | "disconnect"
+                | "timeout"
+                | "claimed"
+                | "partial"
+                | "partial-timeout"
         ));
         let fixture = (fetch && fetch_fault.is_empty()).then(fetch_fixture);
         let provider = mode
@@ -126,17 +132,32 @@ pub fn run(args: &[String]) -> bool {
         assert!(output.status.success());
         assert!(!stderr.contains("panicked at"));
         if fetch && !fetch_fault.is_empty() {
+            if fetch_fault != "launch" {
+                assert_eq!(
+                    stdout
+                        .lines()
+                        .filter(|line| *line == "child_reaped=1")
+                        .count(),
+                    1
+                );
+                assert!(!stdout.contains("child_reap_failed="));
+            }
             assert_eq!(stderr.matches("embedder notified").count(), 1);
             assert!(stderr.contains(&format!(
                 "startup_graph_fetch_fault={fetch_fault} sandboxed={sandboxed} transfer_stopped=true cleanup=true"
             )));
             let cleanup = match fetch_fault.as_str() {
-                "disconnect" | "timeout" | "partial" => "accepted=1 claimed=0 closed=1",
+                "disconnect" | "timeout" | "partial" | "partial-timeout" => {
+                    "accepted=1 claimed=0 closed=1"
+                }
                 "claimed" => "accepted=1 claimed=1 closed=0",
                 _ => "accepted=0 claimed=0 closed=0",
             };
             assert!(stdout.contains(&format!("broker_cleanup {cleanup} verified=1")));
-            if matches!(fetch_fault.as_str(), "disconnect" | "timeout" | "partial") {
+            if matches!(
+                fetch_fault.as_str(),
+                "disconnect" | "timeout" | "partial" | "partial-timeout"
+            ) {
                 assert!(stdout.contains(&format!(
                     "broker_callback_fault={fetch_fault} operation=3 accepted=true controls_open=true"
                 )));
@@ -144,32 +165,55 @@ pub fn run(args: &[String]) -> bool {
                 assert!(stdout.contains(&format!(
                     "container_expected={token} container_observed={token} token_measured=1 child_exit=254"
                 )));
-                if fetch_fault == "timeout" {
+                if matches!(fetch_fault.as_str(), "timeout" | "partial-timeout") {
                     assert!(stdout.contains(
                         "broker_runtime_receive_failed deadline_expired=1 child_running=1 controls_open=1"
                     ));
                 }
             }
-            if fetch_fault == "partial" {
+            if matches!(fetch_fault.as_str(), "partial" | "partial-timeout") {
                 for (prefix, suffix) in [
                     ("broker_partial_pending receipt=", " buffered=4"),
                     (
                         "broker_partial_cancel receipt=",
-                        " pending=true exact_operation=true child_running=true controls_open=true",
+                        " pending=true exact_operation=true",
                     ),
-                    ("broker_partial_completion receipt=", " aborted=true"),
-                    ("broker_partial_receive_return receipt=", " failed=true"),
                     (
-                        "broker_partial_verified receipt=",
-                        " child_running=true controls_open=true",
+                        "broker_partial_completion receipt=",
+                        " aborted=true cancelled=true",
                     ),
-                    ("broker_partial_before_terminate=", "1"),
+                    ("broker_partial_receive_return receipt=", " failed=true"),
                 ] {
                     let mut lines = stdout.lines().filter(|line| line.starts_with(prefix));
                     let line = lines.next().unwrap_or_else(|| panic!("missing {prefix}"));
                     assert!(lines.next().is_none(), "repeated {prefix}");
                     assert!(line.ends_with(suffix), "unexpected {line}");
                 }
+            }
+            if fetch_fault == "partial" {
+                assert_eq!(
+                    stdout.matches("broker_partial_before_terminate=1").count(),
+                    1
+                );
+                let mut verified = stdout
+                    .lines()
+                    .filter(|line| line.starts_with("broker_partial_verified receipt="));
+                assert!(
+                    verified
+                        .next()
+                        .unwrap()
+                        .ends_with(" child_running=true controls_open=true")
+                );
+                assert!(verified.next().is_none());
+            } else if fetch_fault == "partial-timeout" {
+                assert_eq!(stdout.matches("broker_partial_cleanup_cancel=1").count(), 1);
+                assert!(!stdout.contains("broker_partial_before_terminate="));
+                assert_eq!(
+                    stderr
+                        .matches("startup_graph_fetch_partial_after_join=true")
+                        .count(),
+                    1
+                );
             }
             if fetch_fault == "claimed" {
                 assert!(
@@ -644,6 +688,8 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
         )
     });
     let (relay, messages) = servo_base::generic_channel::channel().unwrap();
+    // Keep the partial read pending after child exit so cleanup must cancel it.
+    let retained_sender = (fault == "partial-timeout").then(|| relay.clone());
     let resource = std::mem::replace(
         &mut info.initial_script_state.resource_threads.core_thread,
         relay,
@@ -654,7 +700,7 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
     assert_ne!(receipt, 0);
     let wait_ms = if fault == "late" { 0 } else { 4000 };
     let hold_callback = fault == "claimed";
-    let partial_frame = fault == "partial";
+    let partial_frame = matches!(fault.as_str(), "partial" | "partial-timeout");
     let transfer = std::thread::spawn(move || {
         // SAFETY: the one-shot accept binds its actual receiver to this thread.
         unsafe { expect_ipc_receipt(receipt) };
@@ -708,7 +754,7 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
     let code =
         unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) };
     eprintln!("startup_graph_fetch_native_return={code}");
-    if partial_frame {
+    if fault == "partial" {
         // SAFETY: verification records completion and receive return before terminating the child.
         assert!(unsafe { check_ipc_partial_cancel(receipt) });
     }
@@ -720,6 +766,12 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
         std::thread::sleep(Duration::from_millis(1));
     }
     let (transferred, callback) = transfer.join().unwrap();
+    drop(retained_sender);
+    if fault == "partial-timeout" {
+        // SAFETY: the receiving thread has returned after cleanup-loop cancellation.
+        assert!(unsafe { check_ipc_partial_cancel(receipt) });
+        eprintln!("startup_graph_fetch_partial_after_join=true");
+    }
     // SAFETY: both publishers have stopped, including late runtime receipt publication.
     let active = unsafe { launch_ipc_receipt(receipt) };
     assert_ne!(active, 0);
@@ -729,7 +781,7 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool) {
         closed,
         u32::from(matches!(
             fault.as_str(),
-            "disconnect" | "timeout" | "partial"
+            "disconnect" | "timeout" | "partial" | "partial-timeout"
         ))
     );
     if let Some(net_traits::CoreResourceMsg::Fetch(
