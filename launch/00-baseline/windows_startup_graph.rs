@@ -68,6 +68,8 @@ pub fn run(args: &[String]) -> bool {
                 | "--execute-provider-sandbox"
                 | "--document-control"
                 | "--document-sandbox"
+                | "--document-http-control"
+                | "--document-http-sandbox"
                 | "--fetch-control"
                 | "--fetch-sandbox"
                 | "--namespace-provider-control"
@@ -80,6 +82,7 @@ pub fn run(args: &[String]) -> bool {
     {
         let sandboxed = mode.ends_with("-sandbox");
         let document = mode.starts_with("--document-");
+        let document_http = mode.starts_with("--document-http-");
         let execute = document || mode.starts_with("--execute-");
         let fetch = mode.starts_with("--fetch-");
         let fetch_fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
@@ -93,7 +96,8 @@ pub fn run(args: &[String]) -> bool {
                 | "partial"
                 | "partial-timeout"
         ));
-        let fixture = (fetch && fetch_fault.is_empty()).then(fetch_fixture);
+        let fixture = ((fetch && fetch_fault.is_empty()) || document_http)
+            .then(|| fetch_fixture(document_http));
         let provider = mode
             .strip_prefix("--namespace-provider-")
             .or_else(|| mode.strip_prefix("--execute-provider-"));
@@ -108,6 +112,8 @@ pub fn run(args: &[String]) -> bool {
                 });
         let mode = if fetch {
             format!("payload-graph-fetch-{token_mode}-notify")
+        } else if document_http {
+            format!("payload-graph-document-http-{token_mode}")
         } else if document {
             format!("payload-graph-document-{token_mode}")
         } else if execute && provider.is_some() {
@@ -289,6 +295,8 @@ pub fn run(args: &[String]) -> bool {
         }
         if let Some((_, server)) = fixture {
             server.join().unwrap();
+        }
+        if fetch {
             assert!(stderr.contains(&format!(
                 "startup_graph_fetch=verified sandboxed={sandboxed} status=200 bytes={}",
                 FETCH_BODY.len()
@@ -484,7 +492,7 @@ pub fn run(args: &[String]) -> bool {
     true
 }
 
-fn fetch_fixture() -> (String, std::thread::JoinHandle<()>) {
+fn fetch_fixture(document: bool) -> (String, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
@@ -520,12 +528,26 @@ fn fetch_fixture() -> (String, std::thread::JoinHandle<()>) {
             header.push(byte[0]);
         }
         assert!(header.starts_with(b"GET /callback-control HTTP/1.1\r\n"));
+        let (content_type, body) = if document {
+            (
+                "text/html",
+                super::DOCUMENT_PAGE
+                    .strip_prefix("data:text/html,")
+                    .unwrap()
+                    .as_bytes(),
+            )
+        } else {
+            ("text/plain", FETCH_BODY)
+        };
         write!(
             socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            FETCH_BODY.len()
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+            body.len()
         ).unwrap();
-        socket.write_all(FETCH_BODY).unwrap();
+        socket.write_all(body).unwrap();
+        if document {
+            eprintln!("startup_graph_http_document=served bytes={}", body.len());
+        }
     });
     (url, server)
 }

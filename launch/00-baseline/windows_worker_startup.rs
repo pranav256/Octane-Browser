@@ -638,7 +638,12 @@ fn run_page() {
     }
     let startup = Rc::new(Startup::default());
     let document = mode.starts_with("payload-graph-document-");
-    let mut url = Url::parse(if document {
+    let http_url = mode
+        .starts_with("payload-graph-document-http-")
+        .then(|| std::env::var("OCTANE_FETCH_URL").unwrap());
+    let mut url = Url::parse(if let Some(url) = &http_url {
+        url
+    } else if document {
         DOCUMENT_PAGE
     } else if mode.starts_with("shared-") {
         SHARED_PAGE
