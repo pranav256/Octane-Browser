@@ -1,0 +1,484 @@
+//! Fixed worker fixture services. Every token remains owned by Servo's file manager.
+use std::collections::HashSet;
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use net_traits::blob_url_store::BlobURLStoreError;
+use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
+use net_traits::{BlobTokenRefreshRequest, BlobTokenRevocationRequest, CoreResourceMsg};
+use servo::accesskit::Uuid;
+use servo_base::generic_channel::{self, GenericSender, ReceiveError, TryReceiveError};
+use servo_base::id::{PipelineNamespaceId, PipelineNamespaceRequest};
+use servo_url::ImmutableOrigin;
+
+use super::windows_frame::{FRAME, MAX, OK, frame};
+use super::windows_namespace_pipe::{
+    ALLOCATE, DEADLINE, RECEIVE, REPLY_PORT, REQUEST_PORT, wait_for_frame,
+};
+
+const REFRESH: u8 = 3;
+const REVOKE: u8 = 4;
+const RELEASE: u8 = 5;
+pub type Services = Arc<Mutex<Option<BlobService>>>;
+
+pub struct BlobService {
+    pub id: Uuid,
+    pub origin: ImmutableOrigin,
+    service: Option<GetTokenForFileReply>,
+    tokens: HashSet<Uuid>,
+}
+
+impl BlobService {
+    pub fn new(id: Uuid, origin: ImmutableOrigin) -> Self {
+        Self {
+            id,
+            origin,
+            service: None,
+            tokens: HashSet::new(),
+        }
+    }
+
+    pub fn claimed(&mut self, reply: &GetTokenForFileReply) {
+        assert!(
+            self.tokens
+                .insert(reply.token.expect("Worker Blob has no claim"))
+        );
+        self.service = Some(GetTokenForFileReply {
+            token: None,
+            revoke_sender: reply.revoke_sender.clone(),
+            refresh_sender: reply.refresh_sender.clone(),
+        });
+    }
+
+    pub fn owns(&self, token: &net_traits::blob_url_store::BlobToken) -> bool {
+        token.file_id == self.id
+            && token.origin == self.origin
+            && !token.disowned
+            && self.tokens.contains(&token.token)
+    }
+
+    pub fn valid_fetch(
+        &self,
+        request: &net_traits::request::RequestBuilder,
+        document: &net_traits::request::RequestBuilder,
+    ) -> bool {
+        use net_traits::blob_url_store::UrlWithBlobClaim;
+        use net_traits::request::{
+            CredentialsMode, Destination, Origin, ParserMetadata, Referrer, RequestBuilder,
+            RequestMode,
+        };
+        if request.body.is_some()
+            || !request.url_list.is_empty()
+            || request
+                .client
+                .as_ref()
+                .is_none_or(|client| !client.preloaded_resources.is_empty())
+            || request.url.token().is_none_or(|token| !self.owns(token))
+            || request.url.as_str() != format!("blob:null/{}", self.id)
+        {
+            return false;
+        }
+        let mut client = document.client.clone().unwrap();
+        client.origin = Origin::Origin(self.origin.clone());
+        // The loaded fixture document uses its response referrer policy.
+        Arc::make_mut(&mut client.policy_container).referrer_policy =
+            net_traits::ReferrerPolicy::EmptyString;
+        let url = UrlWithBlobClaim::new(request.url.url(), None);
+        let mut expected = RequestBuilder::new(
+            document.target_webview_id,
+            url.clone(),
+            Referrer::NoReferrer,
+        )
+        .client(client)
+        .pipeline_id(document.pipeline_id)
+        .destination(Destination::Worker)
+        .mode(RequestMode::SameOrigin)
+        .credentials_mode(CredentialsMode::CredentialsSameOrigin)
+        .parser_metadata(ParserMetadata::NotParserInserted)
+        .use_url_credentials(true);
+        expected.id = request.id;
+        let mut received = request.clone();
+        received.url = url;
+        serde_json::to_value(received).unwrap() == serde_json::to_value(expected).unwrap()
+    }
+
+    pub fn check_fetch(
+        &self,
+        request: &net_traits::request::RequestBuilder,
+        document: &net_traits::request::RequestBuilder,
+    ) {
+        use net_traits::request::{Destination, Referrer, RequestMode};
+        assert!(
+            self.valid_fetch(request, document),
+            "Altered worker Fetch: {request:?}"
+        );
+        let mut altered = request.clone();
+        altered.destination = Destination::Document;
+        assert!(!self.valid_fetch(&altered, document));
+        altered = request.clone();
+        altered.mode = RequestMode::Navigate;
+        assert!(!self.valid_fetch(&altered, document));
+        altered = request.clone();
+        altered.url = net_traits::blob_url_store::UrlWithBlobClaim::new(request.url.url(), None);
+        assert!(!self.valid_fetch(&altered, document));
+        altered = request.clone();
+        altered.pipeline_id = None;
+        assert!(!self.valid_fetch(&altered, document));
+        altered = request.clone();
+        altered
+            .headers
+            .insert("x-altered-worker", "true".parse().unwrap());
+        assert!(!self.valid_fetch(&altered, document));
+        altered = request.clone();
+        altered.referrer = Referrer::ReferrerUrl(document.url.url());
+        assert!(!self.valid_fetch(&altered, document));
+        altered = request.clone();
+        Arc::make_mut(&mut altered.client.as_mut().unwrap().policy_container).referrer_policy =
+            net_traits::ReferrerPolicy::StrictOriginWhenCrossOrigin;
+        assert!(!self.valid_fetch(&altered, document));
+        eprintln!("startup_graph_worker_request_refusals=7 verified=true");
+    }
+}
+
+pub struct Connection(Mutex<Option<(File, File)>>);
+
+impl Connection {
+    pub fn new(output: File, input: File) -> Self {
+        Self(Mutex::new(Some((output, input))))
+    }
+
+    fn request(&self, op: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
+        let mut connection = self.0.lock().unwrap();
+        let (mut output, mut input) = connection.take().ok_or(io::ErrorKind::NotConnected)?;
+        let deadline = Instant::now() + DEADLINE;
+        let mut exchange = |op, port, bytes: &[u8], size: Option<usize>| -> io::Result<Vec<u8>> {
+            output.write_all(&frame(op, port, bytes))?;
+            wait_for_frame(&input, deadline)?;
+            let mut reply = [0; FRAME];
+            input.read_exact(&mut reply)?;
+            let size = size
+                .unwrap_or_else(|| u32::from_le_bytes(reply[5..9].try_into().unwrap()) as usize);
+            if size > MAX {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let bytes = &reply[9..9 + size];
+            if reply != frame(OK, port, bytes) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(bytes.to_vec())
+        };
+        let reply = if op == ALLOCATE {
+            assert!(payload.is_empty());
+            exchange(ALLOCATE, REQUEST_PORT, &[], Some(0))?;
+            exchange(RECEIVE, REPLY_PORT, &[], Some(4))?
+        } else {
+            exchange(
+                op,
+                REQUEST_PORT,
+                payload,
+                match op {
+                    REFRESH => Some(16),
+                    RELEASE => None,
+                    _ => Some(0),
+                },
+            )?
+        };
+        *connection = Some((output, input));
+        Ok(reply)
+    }
+
+    pub fn namespace(&self) -> io::Result<PipelineNamespaceId> {
+        let reply = self.request(ALLOCATE, &[])?;
+        Ok(PipelineNamespaceId(u32::from_le_bytes(
+            reply.try_into().unwrap(),
+        )))
+    }
+}
+
+pub fn serve(
+    mut input: std::io::PipeReader,
+    mut output: std::io::PipeWriter,
+    namespaces: GenericSender<PipelineNamespaceRequest>,
+    services: Services,
+    resource: GenericSender<CoreResourceMsg>,
+) {
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let (mut allocated, mut refreshed, mut revoked) = (0, 0, 0);
+    let mut released = false;
+    let mut disconnected = false;
+    for _ in 0..128 {
+        match wait_for_frame(&input, deadline) {
+            Ok(()) => (),
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
+                disconnected = true;
+                break;
+            }
+            Err(error) => panic!("Worker service pipe: {error:?}"),
+        }
+        let mut command = [0; FRAME];
+        input.read_exact(&mut command).unwrap();
+        let reply = match command[0] {
+            ALLOCATE => {
+                assert!(allocated < 2);
+                assert_eq!(command, frame(ALLOCATE, REQUEST_PORT, &[]));
+                let (sender, receiver) = generic_channel::channel().unwrap();
+                namespaces.send(PipelineNamespaceRequest(sender)).unwrap();
+                output.write_all(&frame(OK, REQUEST_PORT, &[])).unwrap();
+                wait_for_frame(&input, deadline).unwrap();
+                input.read_exact(&mut command).unwrap();
+                assert_eq!(command, frame(RECEIVE, REPLY_PORT, &[]));
+                let id = receiver
+                    .try_recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("No worker namespace reply within 1 s"));
+                allocated += 1;
+                eprintln!("startup_graph_namespace_issued={}", id.0);
+                frame(OK, REPLY_PORT, &id.0.to_le_bytes())
+            }
+            REFRESH => {
+                let id = Uuid::from_slice(&command[9..25]).unwrap();
+                assert_eq!(command, frame(REFRESH, REQUEST_PORT, id.as_bytes()));
+                let sender = {
+                    let state = services.lock().unwrap();
+                    let blob = state.as_ref().expect("Unregistered Blob refresh");
+                    assert_eq!(id, blob.id);
+                    assert!(blob.tokens.len() < 64);
+                    blob.service.as_ref().unwrap().refresh_sender.clone()
+                };
+                let (sender_reply, receiver) = generic_channel::channel().unwrap();
+                sender
+                    .send(CoreResourceMsg::RefreshTokenForFile(
+                        BlobTokenRefreshRequest {
+                            blob_id: id,
+                            new_token_sender: sender_reply,
+                        },
+                    ))
+                    .unwrap();
+                let token = receiver
+                    .try_recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("No worker token refresh reply within 1 s"));
+                assert!(
+                    services
+                        .lock()
+                        .unwrap()
+                        .as_mut()
+                        .unwrap()
+                        .tokens
+                        .insert(token)
+                );
+                refreshed += 1;
+                frame(OK, REQUEST_PORT, token.as_bytes())
+            }
+            REVOKE => {
+                let id = Uuid::from_slice(&command[9..25]).unwrap();
+                let token = Uuid::from_slice(&command[25..41]).unwrap();
+                assert_eq!(
+                    command,
+                    frame(
+                        REVOKE,
+                        REQUEST_PORT,
+                        &[id.as_bytes().as_slice(), token.as_bytes()].concat()
+                    )
+                );
+                let sender = {
+                    let mut state = services.lock().unwrap();
+                    let blob = state.as_mut().expect("Unregistered Blob revocation");
+                    assert_eq!(id, blob.id);
+                    assert!(blob.tokens.remove(&token), "Unknown or retired Blob token");
+                    blob.service.as_ref().unwrap().revoke_sender.clone()
+                };
+                sender
+                    .send(CoreResourceMsg::RevokeTokenForFile(
+                        BlobTokenRevocationRequest { blob_id: id, token },
+                    ))
+                    .unwrap();
+                revoked += 1;
+                frame(OK, REQUEST_PORT, &[])
+            }
+            RELEASE => {
+                let size = u32::from_le_bytes(command[5..9].try_into().unwrap()) as usize;
+                assert!(size <= MAX);
+                let payload = &command[9..9 + size];
+                assert_eq!(command, frame(RELEASE, REQUEST_PORT, payload));
+                let (id, origin): (Uuid, ImmutableOrigin) =
+                    serde_json::from_slice(payload).unwrap();
+                {
+                    let state = services.lock().unwrap();
+                    let blob = state.as_ref().expect("Unregistered Blob release");
+                    assert_eq!(id, blob.id);
+                    assert_eq!(origin, blob.origin);
+                }
+                assert!(!released && allocated == 2);
+                let (sender, receiver) = generic_channel::channel().unwrap();
+                resource
+                    .send(CoreResourceMsg::ToFileManager(
+                        FileManagerThreadMsg::DecRef(id, origin, sender),
+                    ))
+                    .unwrap();
+                let result: Result<(), BlobURLStoreError> = receiver
+                    .try_recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("No worker Blob release reply within 1 s"));
+                released = result.is_ok();
+                frame(OK, REQUEST_PORT, &serde_json::to_vec(&result).unwrap())
+            }
+            _ => panic!("Unknown worker service operation"),
+        };
+        output.write_all(&reply).unwrap();
+    }
+    assert!(
+        disconnected,
+        "Worker service operation limit reached before pipe closure"
+    );
+    assert_eq!(allocated, 2);
+    assert!(released, "Worker Blob reference was not released");
+    eprintln!("startup_graph_worker_blob_release=verified");
+    assert!(refreshed > 0 && revoked > 0);
+    eprintln!("startup_graph_worker_tokens=verified refreshed={refreshed} revoked={revoked}");
+}
+
+pub struct ChildServices {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl ChildServices {
+    pub fn install(
+        content: &mut servo_constellation::UnprivilegedContent,
+        connection: Arc<Connection>,
+        mut advance: impl FnMut() + Send + 'static,
+    ) -> Self {
+        let servo_constellation::UnprivilegedContent::ScriptEventLoop(info) = content else {
+            panic!("Expected worker script state");
+        };
+        let (sender, receiver) = generic_channel::ipc_channel().unwrap();
+        let remote = std::mem::replace(
+            &mut info.initial_script_state.resource_threads.core_thread,
+            sender,
+        );
+        let (refresh, refreshes) = generic_channel::ipc_channel().unwrap();
+        let (revoke, revocations) = generic_channel::ipc_channel().unwrap();
+        let resource_connection = connection.clone();
+        let token_senders = (refresh.clone(), revoke.clone());
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let tokens = std::thread::spawn(move || {
+            // Keep both channels open while shutdown joins the resource relay.
+            let _token_senders = token_senders;
+            while !stopped.load(Ordering::Acquire) {
+                for receiver in [&refreshes, &revocations] {
+                    match receiver.try_recv_timeout(Duration::from_millis(1)) {
+                        Ok(CoreResourceMsg::RefreshTokenForFile(request)) => {
+                            let reply = connection
+                                .request(REFRESH, request.blob_id.as_bytes())
+                                .unwrap();
+                            request
+                                .new_token_sender
+                                .send(Uuid::from_slice(&reply).unwrap())
+                                .unwrap();
+                        }
+                        Ok(CoreResourceMsg::RevokeTokenForFile(request)) => {
+                            connection
+                                .request(
+                                    REVOKE,
+                                    &[
+                                        request.blob_id.as_bytes().as_slice(),
+                                        request.token.as_bytes(),
+                                    ]
+                                    .concat(),
+                                )
+                                .unwrap();
+                        }
+                        Ok(_) => panic!("Unexpected worker token operation"),
+                        Err(TryReceiveError::Empty) => (),
+                        Err(TryReceiveError::ReceiveError(error)) => {
+                            panic!("Worker token channel: {error}")
+                        }
+                    }
+                }
+            }
+        });
+        let stopped = stop.clone();
+        let resources = std::thread::spawn(move || {
+            let mut callbacks = 0;
+            while !stopped.load(Ordering::Acquire) {
+                let message = match receiver.try_recv_timeout(Duration::from_millis(10)) {
+                    Ok(message) => message,
+                    Err(TryReceiveError::Empty) => continue,
+                    Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => break,
+                    Err(TryReceiveError::ReceiveError(error)) => {
+                        panic!("Worker resource channel: {error}")
+                    }
+                };
+                let message = match message {
+                    CoreResourceMsg::ToFileManager(FileManagerThreadMsg::DecRef(
+                        id,
+                        origin,
+                        reply,
+                    )) => {
+                        let result = resource_connection
+                            .request(RELEASE, &serde_json::to_vec(&(id, origin)).unwrap())
+                            .unwrap();
+                        let result: Result<(), BlobURLStoreError> =
+                            serde_json::from_slice(&result).unwrap();
+                        let successful = result.is_ok();
+                        reply.send(result).unwrap();
+                        assert!(successful, "Worker Blob release failed");
+                        eprintln!("startup_graph_worker_blob_release=received");
+                        continue;
+                    }
+                    CoreResourceMsg::Fetch(..)
+                    | CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(..)) => {
+                        if callbacks != 0 {
+                            advance();
+                        }
+                        callbacks += 1;
+                        message
+                    }
+                    CoreResourceMsg::Cancel(_)
+                    | CoreResourceMsg::ToFileManager(FileManagerThreadMsg::PromoteMemory(..)) => {
+                        message
+                    }
+                    other => panic!("Unsupported worker resource message: {other:?}"),
+                };
+                if let CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(
+                    id,
+                    reply,
+                )) = message
+                {
+                    let (sender, receiver) = generic_channel::ipc_channel().unwrap();
+                    remote
+                        .send(CoreResourceMsg::ToFileManager(
+                            FileManagerThreadMsg::GetTokenForFile(id, sender),
+                        ))
+                        .unwrap();
+                    let mut received = receiver
+                        .try_recv_timeout(Duration::from_secs(1))
+                        .unwrap_or_else(|_| panic!("No worker Blob claim reply within 1 s"));
+                    assert!(received.token.is_some());
+                    received.refresh_sender = refresh.clone();
+                    received.revoke_sender = revoke.clone();
+                    reply.send(received).unwrap();
+                    eprintln!("startup_graph_worker_claim=received");
+                } else {
+                    remote.send(message).unwrap();
+                }
+            }
+            assert_eq!(callbacks, 5);
+        });
+        Self {
+            stop,
+            threads: vec![resources, tokens],
+        }
+    }
+
+    pub fn finish(self) {
+        self.stop.store(true, Ordering::Release);
+        for thread in self.threads {
+            thread.join().unwrap();
+        }
+        eprintln!("startup_graph_worker_services=joined");
+    }
+}

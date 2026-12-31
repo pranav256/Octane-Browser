@@ -72,7 +72,7 @@ static bool fetch_fault(const char *name)
 extern "C" uintptr_t begin_ipc_receipt(unsigned required)
 {
     TransactionLock guard;
-    if (transaction.active || (required != 1 && required != 4) || transaction.id == UINTPTR_MAX / 8)
+    if (transaction.active || (required != 1 && required != 3 && required != 4) || transaction.id == UINTPTR_MAX / 8)
         return 0;
     ++transaction.id;
     transaction.receiver = nullptr;
@@ -583,7 +583,7 @@ extern "C" uintptr_t await_ipc_runtime_receipt(uintptr_t previous, DWORD timeout
 {
     {
         TransactionLock guard;
-        if (!previous || !transaction.active || transaction.id != previous || transaction.claimed != 1 ||
+        if (!previous || !transaction.active || transaction.id != previous || transaction.claimed != transaction.required ||
             requested_after == previous || (runtime_receipt && runtime_receipt != previous))
             return 0;
         requested_after = previous;
@@ -1054,7 +1054,7 @@ static bool verify_ipc_round(HANDLE child, HANDLE input, HANDLE output, ULONGLON
 
 extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required, unsigned rounds)
 {
-    if (rounds > 2)
+    if (rounds > 2 && rounds != 5)
         return false;
     DWORD ready = 0;
     uintptr_t sequence = 1;
@@ -1076,7 +1076,8 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
         {
             {
                 TransactionLock guard;
-                if (!transaction.active || transaction.accepted != 1 || transaction.claimed != 1)
+                if (!transaction.active || transaction.accepted != transaction.required ||
+                    transaction.claimed != transaction.required)
                     return false;
                 if (requested_after == transaction.id)
                 {
@@ -1092,7 +1093,8 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
             bootstrap = previous;
         if (end_ipc_receipt(previous) != 0)
             return false;
-        const uintptr_t next = begin_ipc_receipt(1);
+        const unsigned handles = rounds == 5 && (round == 2 || round == 4) ? 3u : 1u;
+        const uintptr_t next = begin_ipc_receipt(handles);
         if (!next)
             return false;
         {
@@ -1115,7 +1117,7 @@ extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULO
         std::printf("broker_runtime_ready bootstrap=%llu receipt=%llu receiver_bound=true round=%u\n",
                     static_cast<unsigned long long>(bootstrap), static_cast<unsigned long long>(next), round + 1);
         if (!write_value(output, &completed, sizeof(completed)) ||
-            !verify_ipc_round(child, input, output, deadline, 1, true, sequence, 1))
+            !verify_ipc_round(child, input, output, deadline, handles, true, sequence, 1))
             return false;
     }
     return true;

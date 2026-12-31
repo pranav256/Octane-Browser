@@ -4,6 +4,8 @@ mod windows_frame;
 mod windows_namespace_pipe;
 #[cfg(feature = "brokered-graph")]
 mod windows_startup_graph;
+#[cfg(feature = "brokered-graph")]
+mod windows_worker_resources;
 
 use std::cell::Cell;
 use std::io::{self, Read, Write};
@@ -616,7 +618,9 @@ fn run_page() {
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
     let mut preferences = servo::Preferences::default();
-    if mode.starts_with("payload-graph-document-") {
+    if mode.starts_with("payload-graph-document-")
+        || mode == "payload-graph-execute-provider-sandbox"
+    {
         preferences.intl_locale_override = "en-US".into();
     }
     if mode.starts_with("payload-") {

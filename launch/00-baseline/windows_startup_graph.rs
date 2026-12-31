@@ -1,5 +1,6 @@
 // shortcut: forwards through an unsandboxed proxy, replace before production containment.
 type Content = servo_constellation::UnprivilegedContent;
+use super::windows_worker_resources;
 type Delivery = (Content, ipc_channel::ipc::IpcSender<()>);
 const FETCH_BODY: &[u8] = b"octane callback resource control";
 
@@ -109,6 +110,8 @@ pub fn run(args: &[String]) -> bool {
         let provider = mode
             .strip_prefix("--namespace-provider-")
             .or_else(|| mode.strip_prefix("--execute-provider-"));
+        let worker_relay = mode == "--execute-provider-sandbox";
+        let relay_document = document || worker_relay;
         let namespace = mode.starts_with("--namespace-") && provider.is_none();
         let token_mode = if sandboxed { "sandbox" } else { "control" };
         let fault =
@@ -260,10 +263,41 @@ pub fn run(args: &[String]) -> bool {
             }));
             assert!(stderr.contains("startup_graph_execution=completed"));
         }
-        if document {
+        if relay_document {
             assert!(stderr.contains("startup_graph_document_fetch=forwarded"));
             assert!(stderr.contains("startup_graph_document_request_refusals=15 verified=true"));
             assert!(stderr.contains("startup_graph_navigation_relay=joined"));
+        }
+        if worker_relay {
+            assert_eq!(
+                stderr
+                    .matches("startup_graph_worker_claim=received")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                stderr
+                    .matches("startup_graph_worker_fetch=forwarded")
+                    .count(),
+                2
+            );
+            assert_eq!(
+                stderr
+                    .matches("startup_graph_worker_request_refusals=7 verified=true")
+                    .count(),
+                2
+            );
+            assert!(stderr.contains("startup_graph_worker_tokens=verified"));
+            assert!(stderr.contains("startup_graph_worker_blob_release=verified"));
+            assert!(stderr.contains("startup_graph_worker_blob_release=received"));
+            assert!(stderr.contains("startup_graph_worker_services=joined"));
+            assert_eq!(stdout.matches("broker_runtime_ready bootstrap=").count(), 5);
+            assert_eq!(
+                stdout
+                    .matches("broker_cleanup accepted=3 claimed=3 closed=0 verified=1")
+                    .count(),
+                2
+            );
         }
         if namespace {
             assert!(stderr.contains(&format!(
@@ -284,6 +318,7 @@ pub fn run(args: &[String]) -> bool {
             let issued = ids("startup_graph_namespace_issued=");
             if execute {
                 assert_eq!(issued.len(), 2);
+                assert_ne!(issued[0], issued[1]);
                 assert_eq!(ids("startup_graph_namespace_received="), issued);
             } else {
                 assert!(stderr.contains(&format!(
@@ -326,15 +361,15 @@ pub fn run(args: &[String]) -> bool {
         )));
         assert!(stdout.contains(&format!(
             "broker_exports_verified=1 rejected={}",
-            if fetch || document { 16 } else { 13 }
+            if fetch || relay_document { 16 } else { 13 }
         )));
-        if fetch || document {
+        if fetch || relay_document {
             assert!(stdout.contains("broker_exports_verified=1 rejected=13"));
             assert_eq!(
                 stdout
                     .matches("broker_cleanup accepted=1 claimed=1 closed=0 verified=1")
                     .count(),
-                rounds + 1
+                if worker_relay { 4 } else { rounds + 1 }
             );
             assert!(stdout.contains("receiver_bound=true"));
             assert!(stdout.contains("broker_cross_phase_replay_refused=1"));
@@ -424,7 +459,7 @@ pub fn run(args: &[String]) -> bool {
     }
     let (sender, receiver) = ipc_channel::ipc::channel::<Delivery>().unwrap();
     bootstrap.send(sender).unwrap();
-    let (content, complete) = receiver
+    let (mut content, complete) = receiver
         .try_recv_timeout(std::time::Duration::from_secs(4))
         .unwrap();
     let Content::ScriptEventLoop(info) = &content else {
@@ -438,10 +473,9 @@ pub fn run(args: &[String]) -> bool {
     if provider.is_some() && provider != Some("execute") {
         servo::opts::initialize_options(content.opts());
     }
-    if let Some(fault) = provider {
-        check_namespace_provider(args, info, fault, sandboxed);
-    }
-    if args[5] == "brokered-document" {
+    let worker_connection =
+        provider.and_then(|fault| check_namespace_provider(args, info, fault, sandboxed));
+    if args[5] == "brokered-document" || (sandboxed && provider == Some("execute")) {
         // SAFETY: graph delivery is acknowledged before registering this exact resource endpoint.
         unsafe {
             assert!(advance_ipc_export(sandboxed));
@@ -456,6 +490,24 @@ pub fn run(args: &[String]) -> bool {
         // SAFETY: the handleless registration captured and retained the resource sender identity.
         assert!(unsafe { check_ipc_destination() });
     }
+    let worker_services = if sandboxed && provider == Some("execute") {
+        Some(windows_worker_resources::ChildServices::install(
+            &mut content,
+            worker_connection.unwrap(),
+            move || {
+                // SAFETY: only the serial resource relay advances and uses the next receipt.
+                unsafe {
+                    assert!(advance_ipc_export(sandboxed));
+                    assert!(check_ipc_runtime_refusals());
+                }
+            },
+        ))
+    } else {
+        None
+    };
+    let Content::ScriptEventLoop(info) = &content else {
+        unreachable!()
+    };
     if matches!(args[5].as_str(), "brokered-execute" | "brokered-document")
         || provider == Some("execute")
     {
@@ -472,6 +524,9 @@ pub fn run(args: &[String]) -> bool {
         });
         servo::try_run_content_process(token, Default::default()).unwrap();
         delivered.join().unwrap();
+        if let Some(services) = worker_services {
+            services.finish();
+        }
         eprintln!("startup_graph_execution=completed");
     } else {
         if args[5] == "brokered-namespace" {
@@ -1023,15 +1078,45 @@ fn check_document_requests(expected: &net_traits::request::RequestBuilder, opaqu
     eprintln!("startup_graph_document_request_refusals=15 verified=true");
 }
 
-fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool, rounds: usize) {
+type NamespacePipes = (std::io::PipeReader, std::io::PipeWriter);
+
+fn launch_graph(name: &str, mode: &str, sandboxed: bool, pipes: Option<NamespacePipes>) -> i32 {
+    use std::os::windows::io::AsRawHandle;
+    let marker = wide(&std::env::var("OCTANE_GRAPH_MARKER").unwrap());
+    let name = wide(name);
+    let mode = wide(mode);
+    // SAFETY: buffers and any namespace pipe ends stay live through the bounded child launch.
+    unsafe {
+        if let Some((input, output)) = pipes {
+            launch_inherited_namespace(
+                marker.as_ptr(),
+                name.as_ptr(),
+                mode.as_ptr(),
+                sandboxed,
+                input.as_raw_handle() as usize,
+                output.as_raw_handle() as usize,
+            )
+        } else {
+            launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed)
+        }
+    }
+}
+
+fn forward_fetch_callback(
+    mut content: Content,
+    sandboxed: bool,
+    document: bool,
+    rounds: usize,
+    pipes: Option<NamespacePipes>,
+    services: windows_worker_resources::Services,
+) {
     use ipc_channel::ipc::IpcOneShotServer;
     use std::time::{Duration, Instant};
 
-    servo::opts::initialize_options(content.opts());
+    let workers = pipes.is_some();
     if document {
         servo::prefs::set(content.prefs().clone());
-    }
-    if !document {
+    } else {
         check_fetch_requests();
     }
     let Content::ScriptEventLoop(info) = &mut content else {
@@ -1102,6 +1187,8 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool,
     let hold_callback = fault == "claimed";
     let late_callback = fault == "late";
     let partial_frame = matches!(fault.as_str(), "partial" | "partial-timeout");
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = stopped.clone();
     let transfer = std::thread::spawn(move || {
         // SAFETY: the one-shot accept binds its actual receiver to this thread.
         unsafe { expect_ipc_receipt(receipt) };
@@ -1116,6 +1203,8 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool,
         received.try_recv_timeout(Duration::from_secs(3)).unwrap();
         let deadline = Instant::now() + Duration::from_secs(3);
         let mut previous = receipt;
+        let mut worker_document = None;
+        let mut admitted_requests = std::collections::HashSet::new();
         for round in 0..rounds {
             let wait_ms = if late_callback {
                 0
@@ -1167,6 +1256,11 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool,
                     valid_document_request(&message, &expected, opaque),
                     "Altered document fetch request"
                 );
+                let net_traits::CoreResourceMsg::Fetch(ref request, _) = message else {
+                    unreachable!();
+                };
+                assert!(admitted_requests.insert(request.id));
+                worker_document = Some(expected);
             } else {
                 assert!(
                     valid_fetch_request(&message),
@@ -1186,24 +1280,148 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool,
             }
             previous = runtime;
         }
+        if workers {
+            use net_traits::CoreResourceMsg;
+            use net_traits::filemanager_thread::FileManagerThreadMsg;
+            for round in 0..4 {
+                // SAFETY: each resource message gets a fresh receipt bound to this receiver.
+                let runtime = unsafe { await_ipc_runtime_receipt(previous, 3000) };
+                assert!(runtime > previous);
+                unsafe {
+                    expect_ipc_receipt(runtime);
+                    assert!(arm_ipc_runtime_receiver());
+                }
+                loop {
+                    // SAFETY: only this receive may consume the child receipt's exported handles.
+                    unsafe { expect_ipc_receipt(runtime) };
+                    let message = messages
+                        .try_recv_timeout(Duration::from_secs(3))
+                        .unwrap_or_else(|_| panic!("No parent worker resource message within 3 s"));
+                    // SAFETY: real file-manager replies use ordinary IPC outside the child receipt.
+                    unsafe { expect_ipc_receipt(0) };
+                    match message {
+                        CoreResourceMsg::ToFileManager(FileManagerThreadMsg::PromoteMemory(
+                            id,
+                            blob,
+                            valid,
+                            origin,
+                        )) => {
+                            assert!(
+                                round == 0
+                                    && valid
+                                    && matches!(origin, servo_url::ImmutableOrigin::Opaque(_))
+                            );
+                            assert!(services.lock().unwrap().is_none());
+                            assert_eq!(blob.filename, None);
+                            assert_eq!(blob.type_string, "text/javascript");
+                            assert_eq!(
+                                blob.bytes.as_ref(),
+                                b"onmessage = e => postMessage(e.data * 2)"
+                            );
+                            assert_eq!(blob.size, 40);
+                            *services.lock().unwrap() = Some(
+                                windows_worker_resources::BlobService::new(id, origin.clone()),
+                            );
+                            resource
+                                .send(CoreResourceMsg::ToFileManager(
+                                    FileManagerThreadMsg::PromoteMemory(id, blob, valid, origin),
+                                ))
+                                .unwrap();
+                            eprintln!("startup_graph_worker_blob=forwarded bytes=40");
+                        }
+                        CoreResourceMsg::Cancel(ids) => {
+                            assert!(
+                                ids.iter().all(|id| admitted_requests.contains(id)),
+                                "Unadmitted worker cancellation"
+                            );
+                            resource.send(CoreResourceMsg::Cancel(ids)).unwrap();
+                        }
+                        CoreResourceMsg::ToFileManager(FileManagerThreadMsg::GetTokenForFile(
+                            id,
+                            reply,
+                        )) => {
+                            assert!(round == 0 || round == 2);
+                            assert_eq!(services.lock().unwrap().as_ref().unwrap().id, id);
+                            let (sender, receiver) =
+                                servo_base::generic_channel::channel().unwrap();
+                            resource
+                                .send(CoreResourceMsg::ToFileManager(
+                                    FileManagerThreadMsg::GetTokenForFile(id, sender),
+                                ))
+                                .unwrap();
+                            let token = receiver
+                                .try_recv_timeout(Duration::from_secs(1))
+                                .unwrap_or_else(|_| {
+                                    panic!("No parent worker Blob claim reply within 1 s")
+                                });
+                            services.lock().unwrap().as_mut().unwrap().claimed(&token);
+                            reply.send(token).unwrap();
+                            eprintln!("startup_graph_worker_claim=forwarded");
+                            break;
+                        }
+                        CoreResourceMsg::Fetch(
+                            ref request,
+                            net_traits::FetchChannels::ResponseMsg(_),
+                        ) => {
+                            assert!(round == 1 || round == 3);
+                            services
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .unwrap()
+                                .check_fetch(request, worker_document.as_ref().unwrap());
+                            assert!(
+                                admitted_requests.insert(request.id),
+                                "Replayed worker request"
+                            );
+                            resource.send(message).unwrap();
+                            eprintln!("startup_graph_worker_fetch=forwarded");
+                            break;
+                        }
+                        other => panic!("Unexpected worker resource message: {other:?}"),
+                    }
+                }
+                // SAFETY: the current callback and token endpoints have been claimed by typed Rust.
+                unsafe {
+                    expect_ipc_receipt(0);
+                }
+                previous = runtime;
+            }
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                match messages.try_recv_timeout(Duration::from_millis(10)) {
+                    Ok(net_traits::CoreResourceMsg::Cancel(ids)) => {
+                        assert!(
+                            ids.iter().all(|id| admitted_requests.contains(id)),
+                            "Unadmitted final worker cancellation"
+                        );
+                        resource
+                            .send(net_traits::CoreResourceMsg::Cancel(ids))
+                            .unwrap();
+                    }
+                    Err(servo_base::generic_channel::TryReceiveError::Empty) => (),
+                    Err(servo_base::generic_channel::TryReceiveError::ReceiveError(_)) => break,
+                    Ok(other) => panic!("Unexpected final worker message: {other:?}"),
+                }
+            }
+        }
         (true, None)
     });
-    let marker = wide(&std::env::var("OCTANE_GRAPH_MARKER").unwrap());
-    let name = wide(&if fault == "launch" {
+    let name = if fault == "launch" {
         format!("{name}-missing")
     } else {
         name
-    });
-    let mode = wide(if document {
+    };
+    let mode = if workers {
+        "brokered-provider-execute"
+    } else if document {
         "brokered-document"
     } else if rounds == 2 {
         "brokered-fetch-repeat"
     } else {
         "brokered-fetch"
-    });
-    // SAFETY: borrowed buffers remain alive through the bounded child lifetime.
-    let code =
-        unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) };
+    };
+    let code = launch_graph(&name, mode, sandboxed, pipes);
+    stopped.store(true, std::sync::atomic::Ordering::Release);
     eprintln!("startup_graph_fetch_native_return={code}");
     if fault == "partial" {
         // SAFETY: verification records completion and receive return before terminating the child.
@@ -1281,7 +1499,7 @@ fn check_namespace_provider(
     info: &servo_constellation::NewScriptEventLoopProcessInfo,
     fault: &str,
     sandboxed: bool,
-) {
+) -> Option<std::sync::Arc<windows_worker_resources::Connection>> {
     use servo_base::id::{
         PIPELINE_NAMESPACE, PipelineId, PipelineNamespace, ScriptNamespaceSource,
     };
@@ -1322,6 +1540,17 @@ fn check_namespace_provider(
                 .kind(),
             std::io::ErrorKind::NotConnected
         );
+    } else if fault == "execute" && sandboxed {
+        let connection =
+            std::sync::Arc::new(windows_worker_resources::Connection::new(output, input));
+        let namespaces = connection.clone();
+        PipelineNamespace::set_installer_broker(move || {
+            let id = namespaces.namespace()?;
+            eprintln!("startup_graph_namespace_received={}", id.0);
+            Ok(id)
+        })
+        .unwrap();
+        return Some(connection);
     } else {
         let mut request = super::provider(output, input);
         PipelineNamespace::set_installer_broker(move || {
@@ -1336,7 +1565,7 @@ fn check_namespace_provider(
             .unwrap();
     }
     if fault == "execute" {
-        return;
+        return None;
     }
     if fault == "ok" {
         let (reply, receiver) = servo_base::generic_channel::channel().unwrap();
@@ -1395,6 +1624,7 @@ fn check_namespace_provider(
     })
     .join()
     .unwrap();
+    None
 }
 
 pub fn forward(token: String, mode: &str) {
@@ -1404,19 +1634,17 @@ pub fn forward(token: String, mode: &str) {
     let (sender, receiver) = ipc::channel::<Content>().unwrap();
     IpcSender::connect(token).unwrap().send(sender).unwrap();
     let mut content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
-    let document = mode.starts_with("payload-graph-document-");
-    if mode.starts_with("payload-graph-fetch-") || document {
-        let rounds = if mode.contains("-repeat-") { 2 } else { 1 };
-        forward_fetch_callback(content, sandboxed, document, rounds);
-        return;
-    }
+    let workers = mode.starts_with("payload-graph-execute-provider-");
+    let services: windows_worker_resources::Services = Default::default();
+    let document = mode.starts_with("payload-graph-document-") || (workers && sandboxed);
+    let fetch = mode.starts_with("payload-graph-fetch-");
     let provider = mode
         .strip_prefix("payload-graph-provider-")
         .map(|value| value.split('-').next().unwrap())
-        .or_else(|| {
-            mode.strip_prefix("payload-graph-execute-provider-")
-                .map(|_| "ok")
-        });
+        .or(workers.then_some("ok"));
+    if provider.is_some() || fetch || document {
+        servo::opts::initialize_options(content.opts());
+    }
     let namespace = provider.map(|fault| {
         use super::{
             ALLOCATE, FRAME, OK, RECEIVE, REPLY_PORT, REQUEST_PORT, frame, wait_for_frame,
@@ -1424,7 +1652,6 @@ pub fn forward(token: String, mode: &str) {
         use servo_base::id::ScriptNamespaceSource;
         use std::io::{Read, Write};
 
-        servo::opts::initialize_options(content.opts());
         let Content::ScriptEventLoop(info) = &mut content else {
             panic!("Expected script graph")
         };
@@ -1438,13 +1665,19 @@ pub fn forward(token: String, mode: &str) {
         let (rx, mut output) = std::io::pipe().unwrap();
         let fault = fault.to_owned();
         // The fixed execution page starts two workers sequentially.
-        let allocations = if mode.starts_with("payload-graph-execute-provider-") {
-            2
-        } else {
-            1
-        };
+        let allocations = if workers { 2 } else { 1 };
+        let services = services.clone();
+        let resource = info
+            .initial_script_state
+            .resource_threads
+            .core_thread
+            .clone();
         let thread = std::thread::spawn(move || {
             if fault == "missing" {
+                return;
+            }
+            if workers && sandboxed {
+                windows_worker_resources::serve(input, output, requests, services, resource);
                 return;
             }
             for _ in 0..allocations {
@@ -1483,10 +1716,17 @@ pub fn forward(token: String, mode: &str) {
                 eprintln!("startup_graph_namespace_issued={}", id.0);
             }
         });
-        (rx, tx, thread)
+        ((rx, tx), thread)
     });
-    let marker = std::env::var("OCTANE_GRAPH_MARKER").unwrap();
-    let marker = wide(&marker);
+    let (pipes, namespace) = namespace.unzip();
+    if fetch || document {
+        let rounds = if mode.contains("-repeat-") { 2 } else { 1 };
+        forward_fetch_callback(content, sandboxed, document, rounds, pipes, services);
+        if let Some(thread) = namespace {
+            thread.join().unwrap();
+        }
+        return;
+    }
     let (server, name) = IpcOneShotServer::<IpcSender<Delivery>>::new().unwrap();
     // SAFETY: the proxy owns one bootstrap export transaction with the existing broker policy.
     let receipt = unsafe { begin_ipc_receipt(1) };
@@ -1501,8 +1741,7 @@ pub fn forward(token: String, mode: &str) {
         received.try_recv_timeout(Duration::from_secs(4)).unwrap();
         done.send(()).unwrap();
     });
-    let name = wide(&name);
-    let mode = wide(&if mode.starts_with("payload-graph-execute-provider-") {
+    let mode = if workers {
         "brokered-provider-execute".into()
     } else if let Some(fault) = provider {
         format!("brokered-provider-{fault}")
@@ -1512,28 +1751,11 @@ pub fn forward(token: String, mode: &str) {
         "brokered-namespace".into()
     } else {
         "brokered-startup".into()
-    });
-    // SAFETY: all borrowed UTF-16 buffers outlive the launcher's bounded wait and cleanup.
-    let code = if let Some((input, output, thread)) = namespace {
-        use std::os::windows::io::AsRawHandle;
-        // SAFETY: these pipe ends remain owned here until the bounded child launch has completed.
-        let code = unsafe {
-            launch_inherited_namespace(
-                marker.as_ptr(),
-                name.as_ptr(),
-                mode.as_ptr(),
-                sandboxed,
-                input.as_raw_handle() as usize,
-                output.as_raw_handle() as usize,
-            )
-        };
-        drop((input, output));
-        thread.join().unwrap();
-        code
-    } else {
-        // SAFETY: all borrowed buffers outlive the launcher's bounded wait and cleanup.
-        unsafe { launch_inherited_ipc(marker.as_ptr(), name.as_ptr(), mode.as_ptr(), sandboxed) }
     };
+    let code = launch_graph(&name, &mode, sandboxed, pipes);
+    if let Some(thread) = namespace {
+        thread.join().unwrap();
+    }
     assert_eq!(code, 0, "startup graph child sandboxed={sandboxed}");
     completed.recv_timeout(Duration::from_secs(1)).unwrap();
     transfer.join().unwrap();
