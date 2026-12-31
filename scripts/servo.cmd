@@ -20,5 +20,7 @@ set "RUSTC_BOOTSTRAP=crown,script,script_webcrypto,script_webgpu,script_bindings
 set "SERVO_STYLE_THREAD_STACK_SIZE_KB=8192"
 set "CARGO_TARGET_DIR=%~dp0..\target\servo"
 if not defined CARGO_BUILD_JOBS set "CARGO_BUILD_JOBS=2"
+if not defined GSTREAMER_1_0_ROOT_MSVC_X86_64 set "GSTREAMER_1_0_ROOT_MSVC_X86_64=%~dp0..\servo\target\dependencies\gstreamer\1.0\msvc_x86_64"
+set "PATH=%GSTREAMER_1_0_ROOT_MSVC_X86_64%\bin;%PATH%"
 cargo %*
 exit /b %errorlevel%
