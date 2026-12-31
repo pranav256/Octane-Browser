@@ -56,6 +56,10 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 pub fn run(args: &[String]) -> bool {
+    let native = matches!(args, [mode, flag]
+        if matches!(mode.as_str(), "--execute-provider-control" | "--execute-provider-sandbox")
+        && flag == "--native-link");
+    let args = if native { &args[..1] } else { args };
     if let [mode] = args
         && matches!(
             mode.as_str(),
@@ -143,7 +147,10 @@ pub fn run(args: &[String]) -> bool {
         };
         // Captured pipes stay open until the proxy finishes after the root exits.
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command.arg("--page").env(super::MODE, mode);
+        command
+            .arg("--page")
+            .env(super::MODE, mode)
+            .env("VOLTEIA_NATIVE_LINK", if native { "1" } else { "0" });
         if let Some((url, _)) = &fixture {
             command.env("VOLTEIA_FETCH_URL", url);
         } else if fetch {
@@ -256,6 +263,11 @@ pub fn run(args: &[String]) -> bool {
             usize::from(!execute)
         );
         if execute {
+            if native {
+                assert!(stderr.contains(
+                    "startup_graph_native_link=verified role=Link label=Continue fragment=confirmed"
+                ));
+            }
             assert!(stderr.contains(if document {
                 "document:ready"
             } else {
@@ -1109,6 +1121,7 @@ fn forward_fetch_callback(
     rounds: usize,
     pipes: Option<NamespacePipes>,
     services: windows_worker_resources::Services,
+    fonts: Option<std::sync::Arc<windows_worker_resources::FontService>>,
 ) {
     use ipc_channel::ipc::IpcOneShotServer;
     use std::time::{Duration, Instant};
@@ -1158,6 +1171,10 @@ fn forward_fetch_callback(
                 match browser.try_recv_timeout(Duration::from_millis(20)) {
                     Ok(message) => {
                         if !captured && let ScriptThreadMessage::SpawnPipeline(info) = &message {
+                            if let Some(fonts) = &fonts {
+                                assert!(info.parent_info.is_none());
+                                *fonts.painter.lock().unwrap() = Some(info.webview_state.id.into());
+                            }
                             let opaque = !matches!(
                                 info.load_data.load_origin,
                                 servo_constellation_traits::LoadOrigin::Script(_)
@@ -1634,6 +1651,16 @@ pub fn forward(token: String, mode: &str) {
     let (sender, receiver) = ipc::channel::<Content>().unwrap();
     IpcSender::connect(token).unwrap().send(sender).unwrap();
     let mut content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
+    let native = content.prefs().accessibility_enabled;
+    let fonts = native.then(|| {
+        let Content::ScriptEventLoop(info) = &content else {
+            panic!("Expected script graph")
+        };
+        std::sync::Arc::new(windows_worker_resources::FontService {
+            sender: info.initial_script_state.system_font_service.0.clone(),
+            painter: std::sync::Mutex::new(None),
+        })
+    });
     let workers = mode.starts_with("payload-graph-execute-provider-");
     let services: windows_worker_resources::Services = Default::default();
     let document = mode.starts_with("payload-graph-document-") || (workers && sandboxed);
@@ -1672,12 +1699,13 @@ pub fn forward(token: String, mode: &str) {
             .resource_threads
             .core_thread
             .clone();
+        let fonts = fonts.clone();
         let thread = std::thread::spawn(move || {
             if fault == "missing" {
                 return;
             }
             if workers && sandboxed {
-                windows_worker_resources::serve(input, output, requests, services, resource);
+                windows_worker_resources::serve(input, output, requests, services, resource, fonts);
                 return;
             }
             for _ in 0..allocations {
@@ -1721,7 +1749,7 @@ pub fn forward(token: String, mode: &str) {
     let (pipes, namespace) = namespace.unzip();
     if fetch || document {
         let rounds = if mode.contains("-repeat-") { 2 } else { 1 };
-        forward_fetch_callback(content, sandboxed, document, rounds, pipes, services);
+        forward_fetch_callback(content, sandboxed, document, rounds, pipes, services, fonts);
         if let Some(thread) = namespace {
             thread.join().unwrap();
         }

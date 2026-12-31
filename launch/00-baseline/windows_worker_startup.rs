@@ -7,7 +7,7 @@ mod windows_startup_graph;
 #[cfg(feature = "brokered-graph")]
 mod windows_worker_resources;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io::{self, Read, Write};
 use std::os::windows::io::AsHandle;
 use std::process::Command;
@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use dpi::PhysicalSize;
 use ipc_channel::ipc::{self, IpcReceiverSet, IpcSelectionResult, IpcSender};
+use servo::accesskit::{Action, ActionRequest, Role, TreeUpdate};
 use servo::{
     RenderingContext, ServoBuilder, SoftwareRenderingContext, WebView, WebViewBuilder,
     WebViewDelegate,
@@ -139,9 +140,13 @@ fn open_broker(requests: BrokerRequests) -> io::Result<(io::PipeReader, io::Pipe
 }
 
 #[derive(Default)]
-struct Startup(Cell<Option<servo::WebViewId>>);
+struct Startup(Cell<Option<servo::WebViewId>>, RefCell<Vec<TreeUpdate>>);
 
 impl WebViewDelegate for Startup {
+    fn notify_accessibility_tree_update(&self, _: WebView, update: TreeUpdate) {
+        self.1.borrow_mut().push(update);
+    }
+
     fn notify_crashed(&self, view: WebView, reason: String, _: Option<String>) {
         let mode = std::env::var(MODE).unwrap();
         assert!(
@@ -611,6 +616,8 @@ fn check_isolation(servo: servo::Servo, context: Rc<SoftwareRenderingContext>) {
 
 fn run_page() {
     let mode = std::env::var(MODE).unwrap();
+    let native = mode.starts_with("payload-graph-execute-provider-")
+        && std::env::var("VOLTEIA_NATIVE_LINK").as_deref() == Ok("1");
     if uses_broker(&mode) {
         EventLoop::set_namespace_broker(open_broker).unwrap();
     }
@@ -618,6 +625,7 @@ fn run_page() {
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
     let mut preferences = servo::Preferences::default();
+    preferences.accessibility_enabled = native;
     if mode.starts_with("payload-graph-document-")
         || mode == "payload-graph-execute-provider-sandbox"
     {
@@ -645,8 +653,13 @@ fn run_page() {
     let http_url = mode
         .starts_with("payload-graph-document-http-")
         .then(|| std::env::var("VOLTEIA_FETCH_URL").unwrap());
+    let native_page = format!(
+        "{PAGE}<a href='%23wrong'>Cancel</a><a aria-label='Continue' href='%23confirmed'>Next</a>"
+    );
     let mut url = Url::parse(if let Some(url) = &http_url {
         url
+    } else if native {
+        &native_page
     } else if document {
         DOCUMENT_PAGE
     } else if mode.starts_with("shared-") {
@@ -658,10 +671,15 @@ fn run_page() {
     if mode == "shared-manager-disconnect" {
         url.set_fragment(Some("two-clients"));
     }
+    let mut confirmed = url.clone();
+    confirmed.set_fragment(Some("confirmed"));
     let view = WebViewBuilder::new(&servo, context)
         .delegate(startup.clone())
-        .url(url)
+        .url(url.clone())
         .build();
+    view.set_accessibility_active(native);
+    let mut action = None;
+    let mut clicked = false;
     let deadline = Instant::now()
         + Duration::from_secs(if mode == "payload-stall-notify" {
             40
@@ -670,6 +688,23 @@ fn run_page() {
         });
     loop {
         servo.spin_event_loop();
+        if native && !clicked {
+            for update in startup.1.take() {
+                if let Some((target_node, node)) = update
+                    .nodes
+                    .into_iter()
+                    .find(|(_, node)| node.role() == Role::Link && node.label() == Some("Continue"))
+                {
+                    assert!(node.supports_action(Action::Click));
+                    action = Some(ActionRequest {
+                        action: Action::Click,
+                        target_tree: update.tree_id,
+                        target_node,
+                        data: None,
+                    });
+                }
+            }
+        }
         if startup.0.get().is_some() {
             assert!(mode.ends_with("-notify"));
             eprintln!("embedder notified");
@@ -691,6 +726,25 @@ fn run_page() {
         }
         if !document && title.as_deref() == Some("result:40") {
             assert!(!expects_worker_error(&mode));
+            if native {
+                if let Some(action) = action.take() {
+                    assert!(!clicked);
+                    assert_eq!(view.url().as_ref(), Some(&url));
+                    servo.forward_accessibility_action(action);
+                    clicked = true;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "native link timeout: clicked={clicked}"
+                );
+                if view.url().as_ref() != Some(&confirmed) {
+                    continue;
+                }
+                assert!(clicked);
+                eprintln!(
+                    "startup_graph_native_link=verified role=Link label=Continue fragment=confirmed"
+                );
+            }
             eprintln!("result:40");
             return;
         }

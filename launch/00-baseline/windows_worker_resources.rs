@@ -7,12 +7,13 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use fonts_traits::{FontIdentifier, FontTemplate, SystemFontServiceMessage};
 use net_traits::blob_url_store::BlobURLStoreError;
 use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
 use net_traits::{BlobTokenRefreshRequest, BlobTokenRevocationRequest, CoreResourceMsg};
 use servo::accesskit::Uuid;
 use servo_base::generic_channel::{self, GenericSender, ReceiveError, TryReceiveError};
-use servo_base::id::{PipelineNamespaceId, PipelineNamespaceRequest};
+use servo_base::id::{PainterId, PipelineNamespaceId, PipelineNamespaceRequest};
 use servo_url::ImmutableOrigin;
 
 use super::windows_frame::{FRAME, MAX, OK, frame};
@@ -23,7 +24,64 @@ use super::windows_namespace_pipe::{
 const REFRESH: u8 = 3;
 const REVOKE: u8 = 4;
 const RELEASE: u8 = 5;
+const FONT_TEMPLATES: u8 = 6;
+const FONT_CHUNK: u8 = 7;
+const FONT_INSTANCE: u8 = 8;
+const FONT_REPLY_LIMIT: usize = 16 * MAX;
 pub type Services = Arc<Mutex<Option<BlobService>>>;
+
+pub struct FontService {
+    pub sender: GenericSender<SystemFontServiceMessage>,
+    pub painter: Mutex<Option<PainterId>>,
+}
+
+fn valid_font_instance(
+    message: &SystemFontServiceMessage,
+    painter: Option<PainterId>,
+    issued: &[FontIdentifier],
+) -> bool {
+    matches!(message,
+        SystemFontServiceMessage::GetFontInstance(id, font, size, _, _, variations, _)
+        if Some(*id) == painter && issued.contains(font)
+            && (1..=12000).contains(&size.0) && variations.is_empty())
+}
+
+fn font_query(
+    payload: &[u8],
+    reply: GenericSender<Vec<FontTemplate>>,
+) -> Option<SystemFontServiceMessage> {
+    if payload.len() > MAX {
+        return None;
+    }
+    let (descriptor, family) = serde_json::from_slice(payload).ok()?;
+    if serde_json::to_vec(&(&descriptor, &family)).ok()?.as_slice() != payload {
+        return None;
+    }
+    let message = SystemFontServiceMessage::GetFontTemplates(descriptor, family, reply);
+    if let SystemFontServiceMessage::GetFontTemplates(Some(descriptor), _, _) = &message
+        && (!(1..=12000).contains(&descriptor.pt_size.0)
+            || !descriptor.variation_settings.is_empty())
+    {
+        return None;
+    }
+    Some(message)
+}
+
+fn check_font_query_refusals() {
+    let (reply, _) = generic_channel::ipc_channel().unwrap();
+    for payload in [
+        b"null".as_slice(),
+        b"{}",
+        b"[]",
+        b"[null,null]",
+        b"[null,1]",
+        b"[null,{}]",
+        &[b' '; MAX + 1],
+    ] {
+        assert!(font_query(payload, reply.clone()).is_none());
+    }
+    eprintln!("startup_graph_font_request_refusals=7 verified=true");
+}
 
 pub struct BlobService {
     pub id: Uuid,
@@ -171,7 +229,23 @@ impl Connection {
             }
             Ok(bytes.to_vec())
         };
-        let reply = if op == ALLOCATE {
+        let reply = if op == FONT_TEMPLATES {
+            let size = exchange(op, REQUEST_PORT, payload, Some(4))?;
+            let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+            if size == 0 || size > FONT_REPLY_LIMIT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut reply = Vec::with_capacity(size);
+            for offset in (0..size).step_by(MAX) {
+                reply.extend(exchange(
+                    FONT_CHUNK,
+                    REQUEST_PORT,
+                    &(offset as u32).to_le_bytes(),
+                    Some((size - offset).min(MAX)),
+                )?);
+            }
+            reply
+        } else if op == ALLOCATE {
             assert!(payload.is_empty());
             exchange(ALLOCATE, REQUEST_PORT, &[], Some(0))?;
             exchange(RECEIVE, REPLY_PORT, &[], Some(4))?
@@ -182,7 +256,7 @@ impl Connection {
                 payload,
                 match op {
                     REFRESH => Some(16),
-                    RELEASE => None,
+                    RELEASE | FONT_INSTANCE => None,
                     _ => Some(0),
                 },
             )?
@@ -205,11 +279,16 @@ pub fn serve(
     namespaces: GenericSender<PipelineNamespaceRequest>,
     services: Services,
     resource: GenericSender<CoreResourceMsg>,
+    fonts: Option<Arc<FontService>>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(6);
     let (mut allocated, mut refreshed, mut revoked) = (0, 0, 0);
     let mut released = false;
     let mut disconnected = false;
+    let mut font_requests = 0;
+    let mut font_reply = None;
+    let mut issued_fonts = Vec::new();
+    let mut font_instances = 0;
     for _ in 0..128 {
         match wait_for_frame(&input, deadline) {
             Ok(()) => (),
@@ -221,7 +300,109 @@ pub fn serve(
         }
         let mut command = [0; FRAME];
         input.read_exact(&mut command).unwrap();
+        assert!(font_reply.is_none() || command[0] == FONT_CHUNK);
         let reply = match command[0] {
+            FONT_TEMPLATES => {
+                let size = u32::from_le_bytes(command[5..9].try_into().unwrap()) as usize;
+                assert!(size <= MAX && font_requests < 8);
+                let payload = &command[9..9 + size];
+                assert_eq!(command, frame(FONT_TEMPLATES, REQUEST_PORT, payload));
+                if font_requests == 0 {
+                    check_font_query_refusals();
+                }
+                let (sender, receiver) = generic_channel::channel().unwrap();
+                let message = font_query(payload, sender).expect("Invalid font query");
+                fonts
+                    .as_ref()
+                    .expect("Unregistered font service")
+                    .sender
+                    .send(message)
+                    .unwrap();
+                let templates = receiver
+                    .try_recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("No font templates within 1 s"));
+                let bytes = serde_json::to_vec(&templates).unwrap();
+                assert!(!templates.is_empty() && bytes.len() <= FONT_REPLY_LIMIT);
+                issued_fonts.extend(templates.iter().map(|font| font.identifier.clone()));
+                assert!(issued_fonts.len() <= 64);
+                let size = bytes.len() as u32;
+                font_reply = Some((bytes, 0));
+                font_requests += 1;
+                frame(OK, REQUEST_PORT, &size.to_le_bytes())
+            }
+            FONT_INSTANCE => {
+                let size = u32::from_le_bytes(command[5..9].try_into().unwrap()) as usize;
+                assert!(size <= MAX && font_instances < 8);
+                let payload = &command[9..9 + size];
+                assert_eq!(command, frame(FONT_INSTANCE, REQUEST_PORT, payload));
+                let (index, painter, size, options, platform): (usize, PainterId, _, _, _) =
+                    serde_json::from_slice(payload).expect("Invalid font instance request");
+                assert_eq!(
+                    serde_json::to_vec(&(index, painter, size, options, platform)).unwrap(),
+                    payload
+                );
+                let identifier = issued_fonts
+                    .get(index)
+                    .expect("Unissued font identifier")
+                    .clone();
+                let (sender, receiver) = generic_channel::channel().unwrap();
+                let mut message = SystemFontServiceMessage::GetFontInstance(
+                    painter,
+                    identifier,
+                    size,
+                    options,
+                    platform,
+                    Vec::new(),
+                    sender,
+                );
+                let service = fonts.as_ref().expect("Unregistered font service");
+                let expected = *service.painter.lock().unwrap();
+                assert!(valid_font_instance(&message, expected, &issued_fonts));
+                if font_instances == 0 {
+                    assert!(!valid_font_instance(&message, None, &issued_fonts));
+                    assert!(!valid_font_instance(
+                        &message,
+                        Some(serde_json::from_str("0").unwrap()),
+                        &issued_fonts
+                    ));
+                    assert!(!valid_font_instance(&message, expected, &[]));
+                    let SystemFontServiceMessage::GetFontInstance(_, _, size, ..) = &mut message
+                    else {
+                        unreachable!();
+                    };
+                    let original = size.0;
+                    size.0 = 0;
+                    assert!(!valid_font_instance(&message, expected, &issued_fonts));
+                    let SystemFontServiceMessage::GetFontInstance(_, _, size, ..) = &mut message
+                    else {
+                        unreachable!();
+                    };
+                    size.0 = original;
+                    eprintln!("startup_graph_font_instance_refusals=4 verified=true");
+                }
+                service.sender.send(message).unwrap();
+                let key = receiver
+                    .try_recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|_| panic!("No font instance within 1 s"));
+                font_instances += 1;
+                frame(OK, REQUEST_PORT, &serde_json::to_vec(&key).unwrap())
+            }
+            FONT_CHUNK => {
+                let offset = u32::from_le_bytes(command[9..13].try_into().unwrap()) as usize;
+                assert_eq!(
+                    command,
+                    frame(FONT_CHUNK, REQUEST_PORT, &(offset as u32).to_le_bytes())
+                );
+                let (bytes, cursor) = font_reply.as_mut().expect("No pending font reply");
+                assert_eq!(offset, *cursor);
+                let end = (*cursor + MAX).min(bytes.len());
+                let reply = frame(OK, REQUEST_PORT, &bytes[*cursor..end]);
+                *cursor = end;
+                if end == bytes.len() {
+                    font_reply = None;
+                }
+                reply
+            }
             ALLOCATE => {
                 assert!(allocated < 2);
                 assert_eq!(command, frame(ALLOCATE, REQUEST_PORT, &[]));
@@ -333,6 +514,13 @@ pub fn serve(
         "Worker service operation limit reached before pipe closure"
     );
     assert_eq!(allocated, 2);
+    assert!(font_reply.is_none());
+    if fonts.is_some() {
+        assert!(font_requests > 0 && font_instances > 0);
+        eprintln!(
+            "startup_graph_fonts=verified queries={font_requests} instances={font_instances}"
+        );
+    }
     assert!(released, "Worker Blob reference was not released");
     eprintln!("startup_graph_worker_blob_release=verified");
     assert!(refreshed > 0 && revoked > 0);
@@ -350,6 +538,7 @@ impl ChildServices {
         connection: Arc<Connection>,
         mut advance: impl FnMut() + Send + 'static,
     ) -> Self {
+        let native = content.prefs().accessibility_enabled;
         let servo_constellation::UnprivilegedContent::ScriptEventLoop(info) = content else {
             panic!("Expected worker script state");
         };
@@ -361,6 +550,7 @@ impl ChildServices {
         let (refresh, refreshes) = generic_channel::ipc_channel().unwrap();
         let (revoke, revocations) = generic_channel::ipc_channel().unwrap();
         let resource_connection = connection.clone();
+        let font_connection = connection.clone();
         let token_senders = (refresh.clone(), revoke.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -468,10 +658,66 @@ impl ChildServices {
             }
             assert_eq!(callbacks, 5);
         });
-        Self {
-            stop,
-            threads: vec![resources, tokens],
+        let mut threads = vec![resources, tokens];
+        if native {
+            let (sender, receiver) = generic_channel::ipc_channel().unwrap();
+            info.initial_script_state.system_font_service.0 = sender;
+            let stopped = stop.clone();
+            threads.push(std::thread::spawn(move || {
+                let mut issued_fonts = Vec::new();
+                while !stopped.load(Ordering::Acquire) {
+                    match receiver.try_recv_timeout(Duration::from_millis(10)) {
+                        Ok(SystemFontServiceMessage::GetFontTemplates(
+                            descriptor,
+                            family,
+                            reply,
+                        )) => {
+                            let payload = serde_json::to_vec(&(descriptor, family)).unwrap();
+                            let result = font_connection.request(FONT_TEMPLATES, &payload).unwrap();
+                            let templates: Vec<FontTemplate> =
+                                serde_json::from_slice(&result).unwrap();
+                            issued_fonts
+                                .extend(templates.iter().map(|font| font.identifier.clone()));
+                            reply.send(templates).unwrap();
+                        }
+                        Ok(SystemFontServiceMessage::GetFontInstance(
+                            painter,
+                            identifier,
+                            size,
+                            options,
+                            platform,
+                            variations,
+                            reply,
+                        )) => {
+                            assert!(variations.is_empty());
+                            let index = issued_fonts
+                                .iter()
+                                .position(|font| *font == identifier)
+                                .expect("Unissued local font identifier");
+                            let payload =
+                                serde_json::to_vec(&(index, painter, size, options, platform))
+                                    .unwrap();
+                            assert!(
+                                payload.len() <= MAX,
+                                "Font instance request has {} bytes",
+                                payload.len()
+                            );
+                            let result = font_connection.request(FONT_INSTANCE, &payload).unwrap();
+                            reply
+                                .send(serde_json::from_slice(&result).unwrap())
+                                .unwrap();
+                        }
+                        Err(TryReceiveError::Empty) => (),
+                        Err(TryReceiveError::ReceiveError(ReceiveError::Disconnected)) => break,
+                        Ok(other) => panic!("Unsupported font service request: {other:?}"),
+                        Err(TryReceiveError::ReceiveError(error)) => {
+                            panic!("Font service channel: {error}")
+                        }
+                    }
+                }
+            }));
         }
+        Self { stop, threads }
     }
 
     pub fn finish(self) {
