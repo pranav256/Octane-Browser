@@ -270,7 +270,7 @@ extern "C" bool receive_endpoints(uintptr_t pipe, uintptr_t *rx, uintptr_t *tx)
 extern "C" bool verify_child_endpoints(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline);
 #endif
 #ifdef BROKERED_IPC_PROBE
-extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required, bool callback_only);
+extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required, unsigned rounds);
 extern "C" void remember_inherited_ipc(HANDLE pipe);
 #endif
 
@@ -370,8 +370,9 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         if (resumed && std::wcsncmp(endpoint, L"brokered-", 9) == 0 &&
             !verify_ipc_export(child.hProcess, reply, output, deadline,
                                std::wcsncmp(endpoint, L"brokered-combined ", 18) == 0 ? 4u : 1u,
-                               std::wcsncmp(endpoint, L"brokered-fetch ", 15) == 0 ||
-                               std::wcsncmp(endpoint, L"brokered-document ", 18) == 0))
+                               std::wcsncmp(endpoint, L"brokered-fetch-repeat ", 22) == 0 ? 2u :
+                               (std::wcsncmp(endpoint, L"brokered-fetch ", 15) == 0 ||
+                                std::wcsncmp(endpoint, L"brokered-document ", 18) == 0) ? 1u : 0u))
             resumed = false;
 #endif
         DWORD total = 0;

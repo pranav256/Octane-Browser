@@ -31,14 +31,14 @@ static HANDLE requests = nullptr, replies = nullptr, inherited = nullptr;
 static DWORD parent_pid = 0;
 static uintptr_t next_sequence = 1;
 static Offer exported{};
-static Offer bootstrap_offer{};
+static Offer previous_offer{};
 static unsigned duplicate_probe = 0;
 static bool invalid_ticket = false;
 static HANDLE runtime_destination = nullptr, runtime_alias = nullptr, retired_bootstrap = nullptr;
 static thread_local bool capture_destination = false, bind_runtime_receiver = false;
-static uintptr_t runtime_receipt = 0, runtime_bootstrap = 0;
+static uintptr_t runtime_receipt = 0, runtime_bootstrap = 0, requested_after = 0;
 static HANDLE runtime_callback = nullptr;
-static bool bootstrap_delivered = false, runtime_ready = false;
+static bool runtime_ready = false;
 static bool partial_write = false;
 static SRWLOCK transaction_lock = SRWLOCK_INIT;
 static thread_local uintptr_t expected_receipt = 0;
@@ -579,20 +579,22 @@ extern "C" bool check_ipc_destination()
     return verified;
 }
 
-extern "C" uintptr_t await_ipc_runtime_receipt(uintptr_t bootstrap, DWORD timeout_ms)
+extern "C" uintptr_t await_ipc_runtime_receipt(uintptr_t previous, DWORD timeout_ms)
 {
     {
         TransactionLock guard;
-        if (!transaction.active || transaction.id != bootstrap || transaction.claimed != 1 || runtime_receipt)
+        if (!previous || !transaction.active || transaction.id != previous || transaction.claimed != 1 ||
+            requested_after == previous || (runtime_receipt && runtime_receipt != previous))
             return 0;
-        bootstrap_delivered = true;
+        requested_after = previous;
     }
     const ULONGLONG deadline = GetTickCount64() + timeout_ms;
     while (GetTickCount64() < deadline)
     {
         {
             TransactionLock guard;
-            if (runtime_receipt)
+            if (requested_after == previous && runtime_receipt > previous &&
+                transaction.active && transaction.id == runtime_receipt)
                 return runtime_receipt;
         }
         Sleep(1);
@@ -789,7 +791,7 @@ extern "C" bool check_callback_export_refusals()
 
 extern "C" bool check_ipc_runtime_refusals()
 {
-    const auto replay = exchange(bootstrap_offer);
+    const auto replay = exchange(previous_offer);
     const bool valid = replay.error == ERROR_INVALID_PARAMETER && !replay.target;
     std::printf("broker_cross_phase_replay_refused=%d\n", valid);
     return valid && check_ipc_export_refusals() && check_callback_export_refusals();
@@ -854,12 +856,15 @@ static bool close_ipc_controls()
     return valid;
 }
 
-extern "C" bool finish_ipc_bootstrap(bool sandboxed)
+extern "C" bool advance_ipc_export(bool sandboxed)
 {
     const bool finished = finish_ipc_round(sandboxed);
-    bootstrap_offer = exported;
-    retired_bootstrap = inherited;
-    inherited = nullptr;
+    previous_offer = exported;
+    if (inherited)
+    {
+        retired_bootstrap = inherited;
+        inherited = nullptr;
+    }
     DWORD ready = 0;
     if (finished && read_until(replies, &ready, sizeof(ready), GetTickCount64() + 4000) && ready == completed)
         return true;
@@ -1047,57 +1052,71 @@ static bool verify_ipc_round(HANDLE child, HANDLE input, HANDLE output, ULONGLON
     return false;
 }
 
-extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required, bool runtime)
+extern "C" bool verify_ipc_export(HANDLE child, HANDLE input, HANDLE output, ULONGLONG deadline, unsigned required, unsigned rounds)
 {
+    if (rounds > 2)
+        return false;
     DWORD ready = 0;
     uintptr_t sequence = 1;
     if (!read_until(input, &ready, sizeof(ready), deadline) || ready != completed ||
         !verify_ipc_round(child, input, output, deadline, required, false, sequence))
         return false;
-    if (!runtime)
+    if (!rounds)
         return true;
-    if (required != 1 || !read_until(input, &ready, sizeof(ready), deadline) || ready != completed)
+    if (required != 1)
         return false;
     uintptr_t bootstrap = 0;
-    for (;;)
+    for (unsigned round = 0; round < rounds; ++round)
     {
+        if (!read_until(input, &ready, sizeof(ready), deadline) || ready != completed)
+            return false;
+        // The child can finish before the relay starts waiting for the next receipt.
+        uintptr_t previous = 0;
+        for (;;)
         {
-            TransactionLock guard;
-            if (!transaction.active || transaction.accepted != 1 || transaction.claimed != 1)
-                return false;
-            if (bootstrap_delivered)
             {
-                bootstrap = transaction.id;
-                break;
+                TransactionLock guard;
+                if (!transaction.active || transaction.accepted != 1 || transaction.claimed != 1)
+                    return false;
+                if (requested_after == transaction.id)
+                {
+                    previous = transaction.id;
+                    break;
+                }
             }
+            if (GetTickCount64() >= deadline)
+                return false;
+            Sleep(1);
         }
-        if (GetTickCount64() >= deadline)
+        if (!round)
+            bootstrap = previous;
+        if (end_ipc_receipt(previous) != 0)
             return false;
-        Sleep(1);
-    }
-    if (end_ipc_receipt(bootstrap) != 0)
-        return false;
-    const uintptr_t next = begin_ipc_receipt(1);
-    if (!next)
-        return false;
-    {
-        TransactionLock guard;
-        runtime_receipt = next;
-        runtime_bootstrap = bootstrap;
-    }
-    for (;;)
-    {
+        const uintptr_t next = begin_ipc_receipt(1);
+        if (!next)
+            return false;
         {
             TransactionLock guard;
-            if (runtime_ready)
-                break;
+            runtime_ready = false;
+            runtime_receipt = next;
+            runtime_bootstrap = bootstrap;
         }
-        if (GetTickCount64() >= deadline)
+        for (;;)
+        {
+            {
+                TransactionLock guard;
+                if (runtime_ready)
+                    break;
+            }
+            if (GetTickCount64() >= deadline)
+                return false;
+            Sleep(1);
+        }
+        std::printf("broker_runtime_ready bootstrap=%llu receipt=%llu receiver_bound=true round=%u\n",
+                    static_cast<unsigned long long>(bootstrap), static_cast<unsigned long long>(next), round + 1);
+        if (!write_value(output, &completed, sizeof(completed)) ||
+            !verify_ipc_round(child, input, output, deadline, 1, true, sequence, 1))
             return false;
-        Sleep(1);
     }
-    std::printf("broker_runtime_ready bootstrap=%llu receipt=%llu receiver_bound=true\n",
-                static_cast<unsigned long long>(bootstrap), static_cast<unsigned long long>(next));
-    return write_value(output, &completed, sizeof(completed)) &&
-           verify_ipc_round(child, input, output, deadline, 1, true, sequence, 1);
+    return true;
 }

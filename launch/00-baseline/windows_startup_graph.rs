@@ -29,11 +29,11 @@ unsafe extern "C" {
         invalid: bool,
     );
     fn check_ipc_export_refusals() -> bool;
-    fn finish_ipc_bootstrap(sandboxed: bool) -> bool;
+    fn advance_ipc_export(sandboxed: bool) -> bool;
     fn arm_ipc_destination() -> bool;
     fn check_ipc_destination() -> bool;
     fn check_ipc_runtime_refusals() -> bool;
-    fn await_ipc_runtime_receipt(bootstrap: usize, timeout_ms: u32) -> usize;
+    fn await_ipc_runtime_receipt(previous: usize, timeout_ms: u32) -> usize;
     fn arm_ipc_runtime_receiver() -> bool;
     fn finish_ipc_export(sandboxed: bool) -> bool;
     fn begin_ipc_receipt(required: u32) -> usize;
@@ -72,6 +72,8 @@ pub fn run(args: &[String]) -> bool {
                 | "--document-http-sandbox"
                 | "--fetch-control"
                 | "--fetch-sandbox"
+                | "--fetch-repeat-control"
+                | "--fetch-repeat-sandbox"
                 | "--namespace-provider-control"
                 | "--namespace-provider-sandbox"
                 | "--namespace-provider-missing-sandbox"
@@ -85,6 +87,11 @@ pub fn run(args: &[String]) -> bool {
         let document_http = mode.starts_with("--document-http-");
         let execute = document || mode.starts_with("--execute-");
         let fetch = mode.starts_with("--fetch-");
+        let rounds = if mode.starts_with("--fetch-repeat-") {
+            2
+        } else {
+            1
+        };
         let fetch_fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
         assert!(matches!(
             fetch_fault.as_str(),
@@ -96,8 +103,9 @@ pub fn run(args: &[String]) -> bool {
                 | "partial"
                 | "partial-timeout"
         ));
+        assert!(rounds == 1 || fetch_fault.is_empty());
         let fixture = ((fetch && fetch_fault.is_empty()) || document_http)
-            .then(|| fetch_fixture(document_http));
+            .then(|| fetch_fixture(document_http, rounds));
         let provider = mode
             .strip_prefix("--namespace-provider-")
             .or_else(|| mode.strip_prefix("--execute-provider-"));
@@ -111,7 +119,10 @@ pub fn run(args: &[String]) -> bool {
                     other => other,
                 });
         let mode = if fetch {
-            format!("payload-graph-fetch-{token_mode}-notify")
+            format!(
+                "payload-graph-fetch-{}{token_mode}-notify",
+                if rounds == 2 { "repeat-" } else { "" }
+            )
         } else if document_http {
             format!("payload-graph-document-http-{token_mode}")
         } else if document {
@@ -323,13 +334,31 @@ pub fn run(args: &[String]) -> bool {
                 stdout
                     .matches("broker_cleanup accepted=1 claimed=1 closed=0 verified=1")
                     .count(),
-                2
+                rounds + 1
             );
             assert!(stdout.contains("receiver_bound=true"));
             assert!(stdout.contains("broker_cross_phase_replay_refused=1"));
             assert!(stdout.contains("broker_runtime_destination_refusals=6 verified=1"));
             assert!(stdout.contains("broker_runtime_cloned_sender=1 closed_sender_refused=1"));
             if fetch {
+                assert_eq!(
+                    stdout.matches("broker_runtime_ready bootstrap=").count(),
+                    rounds
+                );
+                assert_eq!(
+                    stdout
+                        .matches("broker_cross_phase_replay_refused=1")
+                        .count(),
+                    rounds
+                );
+                assert_eq!(
+                    stderr
+                        .matches(&format!(
+                            "startup_graph_fetch=verified sandboxed={sandboxed}"
+                        ))
+                        .count(),
+                    rounds
+                );
                 assert!(stderr.contains("startup_graph_fetch_request_refusals=4 verified=true"));
                 assert!(stderr.contains("startup_graph_fetch=sent_after_delivery"));
             }
@@ -365,6 +394,7 @@ pub fn run(args: &[String]) -> bool {
         args[5].as_str(),
         "brokered-startup"
             | "brokered-fetch"
+            | "brokered-fetch-repeat"
             | "brokered-namespace"
             | "brokered-execute"
             | "brokered-document"
@@ -382,7 +412,7 @@ pub fn run(args: &[String]) -> bool {
             if sandboxed { 20 } else { 10 }
         );
     }
-    if args[5] == "brokered-fetch" {
+    if matches!(args[5].as_str(), "brokered-fetch" | "brokered-fetch-repeat") {
         check_fetch_callback(args, parent, input, output, sandboxed);
         return true;
     }
@@ -414,7 +444,7 @@ pub fn run(args: &[String]) -> bool {
     if args[5] == "brokered-document" {
         // SAFETY: graph delivery is acknowledged before registering this exact resource endpoint.
         unsafe {
-            assert!(finish_ipc_bootstrap(sandboxed));
+            assert!(advance_ipc_export(sandboxed));
             assert!(check_ipc_runtime_refusals());
             assert!(arm_ipc_destination());
         }
@@ -492,7 +522,7 @@ pub fn run(args: &[String]) -> bool {
     true
 }
 
-fn fetch_fixture(document: bool) -> (String, std::thread::JoinHandle<()>) {
+fn fetch_fixture(document: bool, rounds: usize) -> (String, std::thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     use std::time::{Duration, Instant};
 
@@ -501,55 +531,90 @@ fn fetch_fixture(document: bool) -> (String, std::thread::JoinHandle<()>) {
     let url = format!("http://{}/callback-control", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut socket = loop {
-            match listener.accept() {
-                Ok((socket, _)) => break socket,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "Local resource request timed out"
-                    );
-                    std::thread::sleep(Duration::from_millis(5));
+        for _ in 0..rounds {
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "Local resource request timed out"
+                        );
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("Local resource accept failed {error}"),
                 }
-                Err(error) => panic!("Local resource accept failed {error}"),
+            };
+            // Windows inherits the listener's nonblocking mode on accept.
+            socket.set_nonblocking(false).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            socket
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                assert!(Instant::now() < deadline, "Local resource header timed out");
+                assert!(header.len() < 8192);
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                header.push(byte[0]);
             }
-        };
-        socket
-            .set_read_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        socket
-            .set_write_timeout(Some(Duration::from_secs(2)))
-            .unwrap();
-        let mut header = Vec::new();
-        while !header.ends_with(b"\r\n\r\n") {
-            assert!(header.len() < 8192);
-            let mut byte = [0];
-            socket.read_exact(&mut byte).unwrap();
-            header.push(byte[0]);
-        }
-        assert!(header.starts_with(b"GET /callback-control HTTP/1.1\r\n"));
-        let (content_type, body) = if document {
-            (
-                "text/html",
-                super::DOCUMENT_PAGE
-                    .strip_prefix("data:text/html,")
-                    .unwrap()
-                    .as_bytes(),
-            )
-        } else {
-            ("text/plain", FETCH_BODY)
-        };
-        write!(
-            socket,
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-            body.len()
-        ).unwrap();
-        socket.write_all(body).unwrap();
-        if document {
-            eprintln!("startup_graph_http_document=served bytes={}", body.len());
+            assert!(header.starts_with(b"GET /callback-control HTTP/1.1\r\n"));
+            let (content_type, body) = if document {
+                (
+                    "text/html",
+                    super::DOCUMENT_PAGE
+                        .strip_prefix("data:text/html,")
+                        .unwrap()
+                        .as_bytes(),
+                )
+            } else {
+                ("text/plain", FETCH_BODY)
+            };
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+                body.len()
+            ).unwrap();
+            socket.write_all(body).unwrap();
+            if document {
+                eprintln!("startup_graph_http_document=served bytes={}", body.len());
+            }
         }
     });
     (url, server)
+}
+
+#[test]
+fn fetch_fixture_reads_split_headers() {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+
+    let (url, server) = fetch_fixture(false, 2);
+    let address = url
+        .strip_prefix("http://")
+        .unwrap()
+        .split('/')
+        .next()
+        .unwrap();
+    for _ in 0..2 {
+        let mut client = std::net::TcpStream::connect(address).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        client
+            .write_all(b"GET /callback-control HTTP/1.1\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        client.write_all(b"Host: localhost\r\n\r\n").unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert!(reply.ends_with(FETCH_BODY));
+    }
+    server.join().unwrap();
 }
 
 fn check_fetch_callback(
@@ -581,95 +646,110 @@ fn check_fetch_callback(
     servo::opts::initialize_options(content.opts());
     complete.send(()).unwrap();
     // SAFETY: runtime admission waits for both graph delivery and the actual relay receive.
-    let ready = unsafe { finish_ipc_bootstrap(sandboxed) };
+    let ready = unsafe { advance_ipc_export(sandboxed) };
     if std::env::var("OCTANE_FETCH_FAULT").as_deref() == Ok("late") {
         assert!(!ready);
         return;
     }
     assert!(ready);
-    // SAFETY: runtime admission has completed on the measured child control handles.
-    assert!(unsafe { check_ipc_runtime_refusals() });
-    let id = net_traits::request::RequestId::default();
-    let (sender, messages) = std::sync::mpsc::channel();
-    let callback = servo_base::generic_channel::GenericCallback::new(move |message| {
-        let _ = sender.send(message);
-    })
-    .unwrap();
-    // SAFETY: only the immediately following resource send may register its destination.
-    assert!(unsafe { arm_ipc_destination() });
-    let sent = info.initial_script_state.resource_threads.core_thread.send(
-        net_traits::CoreResourceMsg::Fetch(
-            fixed_fetch_request(id),
-            net_traits::FetchChannels::ResponseMsg(callback),
-        ),
-    );
-    let fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
-    if matches!(fault.as_str(), "disconnect" | "timeout") {
-        assert!(sent.is_err());
-        return;
-    }
-    sent.unwrap();
-    // SAFETY: validates the captured destination without changing admission.
-    assert!(unsafe { check_ipc_destination() });
-    eprintln!("startup_graph_fetch=sent_after_delivery");
-    if fault == "claimed" {
-        // SAFETY: completion waits until the proxy has claimed the actual typed callback.
-        assert!(unsafe { finish_ipc_export(sandboxed) });
-        return;
-    }
+    let rounds = if args[5] == "brokered-fetch-repeat" {
+        2
+    } else {
+        1
+    };
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut response = false;
-    let mut body = Vec::new();
-    let mut eof = false;
-    for _ in 0..16 {
-        let message: FetchResponseMsg = messages
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .unwrap()
-            .unwrap();
-        assert_eq!(message.request_id(), id);
-        match message {
-            FetchResponseMsg::ProcessResponse(_, result) => {
-                assert!(!response);
-                let metadata = result.unwrap();
-                assert_eq!(metadata.metadata().status.raw_code(), 200);
-                assert_eq!(
-                    metadata.metadata().final_url.as_str(),
-                    std::env::var("OCTANE_FETCH_URL").unwrap()
-                );
-                assert!(!metadata.metadata().redirected);
-                response = true;
+    for round in 0..rounds {
+        // SAFETY: each fresh runtime receipt has completed on the measured child control handles.
+        assert!(unsafe { check_ipc_runtime_refusals() });
+        let id = net_traits::request::RequestId::default();
+        let (sender, messages) = std::sync::mpsc::channel();
+        let callback = servo_base::generic_channel::GenericCallback::new(move |message| {
+            let _ = sender.send(message);
+        })
+        .unwrap();
+        // SAFETY: only the immediately following resource send may register its destination.
+        if round == 0 {
+            assert!(unsafe { arm_ipc_destination() });
+        }
+        let sent = info.initial_script_state.resource_threads.core_thread.send(
+            net_traits::CoreResourceMsg::Fetch(
+                fixed_fetch_request(id),
+                net_traits::FetchChannels::ResponseMsg(callback),
+            ),
+        );
+        let fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+        if matches!(fault.as_str(), "disconnect" | "timeout") {
+            assert!(sent.is_err());
+            return;
+        }
+        sent.unwrap();
+        // SAFETY: validates the captured destination without changing admission.
+        assert!(unsafe { check_ipc_destination() });
+        eprintln!("startup_graph_fetch=sent_after_delivery");
+        if fault == "claimed" {
+            // SAFETY: completion waits until the proxy has claimed the actual typed callback.
+            assert!(unsafe { finish_ipc_export(sandboxed) });
+            return;
+        }
+        let mut response = false;
+        let mut body = Vec::new();
+        let mut eof = false;
+        for _ in 0..16 {
+            let message: FetchResponseMsg = messages
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap()
+                .unwrap();
+            assert_eq!(message.request_id(), id);
+            match message {
+                FetchResponseMsg::ProcessResponse(_, result) => {
+                    assert!(!response);
+                    let metadata = result.unwrap();
+                    assert_eq!(metadata.metadata().status.raw_code(), 200);
+                    assert_eq!(
+                        metadata.metadata().final_url.as_str(),
+                        std::env::var("OCTANE_FETCH_URL").unwrap()
+                    );
+                    assert!(!metadata.metadata().redirected);
+                    response = true;
+                }
+                FetchResponseMsg::ProcessResponseChunk(_, chunk) => {
+                    assert!(response);
+                    assert!(body.len() + chunk.len() <= FETCH_BODY.len());
+                    body.extend_from_slice(&chunk);
+                }
+                FetchResponseMsg::ProcessResponseEOF(_, result, _) => {
+                    result.unwrap();
+                    assert!(response);
+                    assert_eq!(body, FETCH_BODY);
+                    eof = true;
+                    break;
+                }
+                FetchResponseMsg::ProcessContentLength(_, length) => {
+                    assert_eq!(length, FETCH_BODY.len())
+                }
+                FetchResponseMsg::ProcessCspViolations(_, violations) => {
+                    assert!(violations.is_empty())
+                }
+                message => panic!("Unexpected bodyless fetch callback {message:?}"),
             }
-            FetchResponseMsg::ProcessResponseChunk(_, chunk) => {
-                assert!(response);
-                assert!(body.len() + chunk.len() <= FETCH_BODY.len());
-                body.extend_from_slice(&chunk);
-            }
-            FetchResponseMsg::ProcessResponseEOF(_, result, _) => {
-                result.unwrap();
-                assert!(response);
-                assert_eq!(body, FETCH_BODY);
-                eof = true;
-                break;
-            }
-            FetchResponseMsg::ProcessContentLength(_, length) => {
-                assert_eq!(length, FETCH_BODY.len())
-            }
-            FetchResponseMsg::ProcessCspViolations(_, violations) => assert!(violations.is_empty()),
-            message => panic!("Unexpected bodyless fetch callback {message:?}"),
+        }
+        assert!(eof);
+        eprintln!(
+            "startup_graph_fetch=verified sandboxed={sandboxed} status=200 bytes={} request={id:?}",
+            FETCH_BODY.len()
+        );
+        if round + 1 < rounds {
+            // SAFETY: the callback completed before retiring this receipt and waiting for the next one.
+            assert!(unsafe { advance_ipc_export(sandboxed) });
         }
     }
-    assert!(eof);
     servo_constellation::FromScriptLogger::report_startup_failure(
         &info.initial_script_state.script_to_constellation_sender,
         info.initial_script_state.id,
         super::PAYLOAD_INSPECTED.into(),
     );
-    // SAFETY: the one callback export is consumed before the broker closes its control pipes.
+    // SAFETY: the final callback export is consumed before the broker closes its control pipes.
     assert!(unsafe { finish_ipc_export(sandboxed) });
-    eprintln!(
-        "startup_graph_fetch=verified sandboxed={sandboxed} status=200 bytes={} request={id:?}",
-        FETCH_BODY.len()
-    );
 }
 
 fn fixed_fetch_request(id: net_traits::request::RequestId) -> net_traits::request::RequestBuilder {
@@ -943,7 +1023,7 @@ fn check_document_requests(expected: &net_traits::request::RequestBuilder, opaqu
     eprintln!("startup_graph_document_request_refusals=15 verified=true");
 }
 
-fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool) {
+fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool, rounds: usize) {
     use ipc_channel::ipc::IpcOneShotServer;
     use std::time::{Duration, Instant};
 
@@ -1019,8 +1099,8 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool)
     // SAFETY: only one bootstrap sender is admitted before the graph is delivered.
     let receipt = unsafe { begin_ipc_receipt(1) };
     assert_ne!(receipt, 0);
-    let wait_ms = if fault == "late" { 0 } else { 4000 };
     let hold_callback = fault == "claimed";
+    let late_callback = fault == "late";
     let partial_frame = matches!(fault.as_str(), "partial" | "partial-timeout");
     let transfer = std::thread::spawn(move || {
         // SAFETY: the one-shot accept binds its actual receiver to this thread.
@@ -1034,55 +1114,77 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool)
         let (complete, received) = ipc_channel::ipc::channel().unwrap();
         sender.send((content, complete)).unwrap();
         received.try_recv_timeout(Duration::from_secs(3)).unwrap();
-        // SAFETY: the ACK precedes publication of the second serial receipt.
-        let runtime = unsafe { await_ipc_runtime_receipt(receipt, wait_ms) };
-        if runtime == 0 {
-            return (false, None);
-        }
-        // SAFETY: the next ordinary receive must bind before runtime readiness is signalled.
-        unsafe {
-            expect_ipc_receipt(runtime);
-            assert!(arm_ipc_runtime_receiver());
-        }
         let deadline = Instant::now() + Duration::from_secs(3);
-        let mut message =
-            messages.try_recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        if document {
-            assert!(
-                matches!(&message, Ok(net_traits::CoreResourceMsg::Cancel(ids)) if ids.is_empty())
-            );
-            message = messages.try_recv_timeout(deadline.saturating_duration_since(Instant::now()));
-        }
-        if partial_frame {
-            // SAFETY: the completion hook has observed this receipt's aborted kernel read.
-            assert!(unsafe { observe_ipc_receive_return(runtime, message.is_err()) });
-        }
-        // SAFETY: no subsequent receive may consume this receipt.
-        unsafe { expect_ipc_receipt(0) };
-        let Ok(message) = message else {
-            return (false, None);
-        };
-        if let Some(trusted) = trusted {
-            let (expected, opaque) = trusted
-                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-                .unwrap();
-            check_document_requests(&expected, opaque);
-            assert!(
-                valid_document_request(&message, &expected, opaque),
-                "Altered document fetch request"
-            );
-        } else {
-            assert!(
-                valid_fetch_request(&message),
-                "Altered runtime fetch request"
-            );
-        }
-        if hold_callback {
-            return (false, Some(message));
-        }
-        resource.send(message).unwrap();
-        if document {
-            eprintln!("startup_graph_document_fetch=forwarded");
+        let mut previous = receipt;
+        for round in 0..rounds {
+            let wait_ms = if late_callback {
+                0
+            } else {
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .try_into()
+                    .unwrap()
+            };
+            // SAFETY: only the immediately preceding claimed receipt may wait for the next generation.
+            assert_eq!(unsafe { await_ipc_runtime_receipt(0, 0) }, 0);
+            let runtime = unsafe { await_ipc_runtime_receipt(previous, wait_ms) };
+            if runtime == 0 {
+                return (false, None);
+            }
+            assert!(runtime > previous);
+            // SAFETY: a retired receipt cannot request the same handoff twice.
+            assert_eq!(unsafe { await_ipc_runtime_receipt(previous, 0) }, 0);
+            // SAFETY: the next ordinary receive must bind before runtime readiness is signalled.
+            unsafe {
+                expect_ipc_receipt(runtime);
+                assert!(arm_ipc_runtime_receiver());
+            }
+            let mut message =
+                messages.try_recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            if document {
+                assert!(
+                    matches!(&message, Ok(net_traits::CoreResourceMsg::Cancel(ids)) if ids.is_empty())
+                );
+                message =
+                    messages.try_recv_timeout(deadline.saturating_duration_since(Instant::now()));
+            }
+            if partial_frame {
+                // SAFETY: the completion hook has observed this receipt's aborted kernel read.
+                assert!(unsafe { observe_ipc_receive_return(runtime, message.is_err()) });
+            }
+            // SAFETY: no subsequent receive may consume this receipt.
+            unsafe { expect_ipc_receipt(0) };
+            let Ok(message) = message else {
+                return (false, None);
+            };
+            if let Some(trusted) = &trusted {
+                let (expected, opaque) = trusted
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap();
+                check_document_requests(&expected, opaque);
+                assert!(
+                    valid_document_request(&message, &expected, opaque),
+                    "Altered document fetch request"
+                );
+            } else {
+                assert!(
+                    valid_fetch_request(&message),
+                    "Altered runtime fetch request"
+                );
+            }
+            if hold_callback {
+                return (false, Some(message));
+            }
+            resource.send(message).unwrap();
+            if document {
+                eprintln!("startup_graph_document_fetch=forwarded");
+            }
+            if round != 0 {
+                // SAFETY: the original startup receipt is stale after the second runtime handoff.
+                assert_eq!(unsafe { await_ipc_runtime_receipt(receipt, 0) }, 0);
+            }
+            previous = runtime;
         }
         (true, None)
     });
@@ -1094,6 +1196,8 @@ fn forward_fetch_callback(mut content: Content, sandboxed: bool, document: bool)
     });
     let mode = wide(if document {
         "brokered-document"
+    } else if rounds == 2 {
+        "brokered-fetch-repeat"
     } else {
         "brokered-fetch"
     });
@@ -1302,7 +1406,8 @@ pub fn forward(token: String, mode: &str) {
     let mut content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
     let document = mode.starts_with("payload-graph-document-");
     if mode.starts_with("payload-graph-fetch-") || document {
-        forward_fetch_callback(content, sandboxed, document);
+        let rounds = if mode.contains("-repeat-") { 2 } else { 1 };
+        forward_fetch_callback(content, sandboxed, document, rounds);
         return;
     }
     let provider = mode
