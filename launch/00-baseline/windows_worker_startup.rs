@@ -616,8 +616,10 @@ fn check_isolation(servo: servo::Servo, context: Rc<SoftwareRenderingContext>) {
 
 fn run_page() {
     let mode = std::env::var(MODE).unwrap();
+    let native_memory = mode.starts_with("payload-graph-execute-provider-")
+        && std::env::var("VOLTEIA_NATIVE_MEMORY").as_deref() == Ok("1");
     let native = mode.starts_with("payload-graph-execute-provider-")
-        && std::env::var("VOLTEIA_NATIVE_LINK").as_deref() == Ok("1");
+        && (std::env::var("VOLTEIA_NATIVE_LINK").as_deref() == Ok("1") || native_memory);
     if uses_broker(&mode) {
         EventLoop::set_namespace_broker(open_broker).unwrap();
     }
@@ -743,6 +745,41 @@ fn run_page() {
                 assert!(clicked);
                 eprintln!(
                     "startup_graph_native_link=verified role=Link label=Continue fragment=confirmed"
+                );
+            }
+            if native_memory {
+                let (callback, reports) = generic_channel::GenericCallback::new_blocking().unwrap();
+                servo.create_memory_report(callback);
+                let report = loop {
+                    match reports.try_recv() {
+                        Ok(report) => break report,
+                        Err(TryReceiveError::Empty) => {
+                            assert!(Instant::now() < deadline, "memory report timeout");
+                            servo.spin_event_loop();
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(TryReceiveError::ReceiveError(_)) => {
+                            panic!("memory profiler disconnected")
+                        }
+                    }
+                };
+                assert_eq!(report.results.len(), 2);
+                let parent = report.results.iter().find(|r| r.is_main_process).unwrap();
+                let child = report.results.iter().find(|r| !r.is_main_process).unwrap();
+                assert_eq!(parent.pid, std::process::id());
+                assert!(child.pid != 0 && child.pid != parent.pid);
+                assert!(!parent.reports.is_empty() && !child.reports.is_empty());
+                let child_bytes = child
+                    .reports
+                    .iter()
+                    .fold(0usize, |sum, r| sum.saturating_add(r.size));
+                assert!(child_bytes > 0);
+                eprintln!(
+                    "startup_graph_memory_report=verified parent_pid={} parent_reports={} child_pid={} child_reports={} child_bytes={child_bytes}",
+                    parent.pid,
+                    parent.reports.len(),
+                    child.pid,
+                    child.reports.len()
                 );
             }
             eprintln!("result:40");

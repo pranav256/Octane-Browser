@@ -56,9 +56,17 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 pub fn run(args: &[String]) -> bool {
-    let native = matches!(args, [mode, flag]
-        if matches!(mode.as_str(), "--execute-provider-control" | "--execute-provider-sandbox")
-        && flag == "--native-link");
+    let (native, native_memory) = match args {
+        [mode, flag]
+            if matches!(
+                mode.as_str(),
+                "--execute-provider-control" | "--execute-provider-sandbox"
+            ) && matches!(flag.as_str(), "--native-link" | "--native-memory") =>
+        {
+            (true, flag == "--native-memory")
+        }
+        _ => (false, false),
+    };
     let args = if native { &args[..1] } else { args };
     if let [mode] = args
         && matches!(
@@ -150,7 +158,14 @@ pub fn run(args: &[String]) -> bool {
         command
             .arg("--page")
             .env(super::MODE, mode)
-            .env("VOLTEIA_NATIVE_LINK", if native { "1" } else { "0" });
+            .env("VOLTEIA_NATIVE_LINK", if native { "1" } else { "0" })
+            .env(
+                "VOLTEIA_NATIVE_MEMORY",
+                if native_memory { "1" } else { "0" },
+            );
+        if native_memory {
+            command.env("RUST_LOG", "profile_traits=warn,net_traits=warn");
+        }
         if let Some((url, _)) = &fixture {
             command.env("VOLTEIA_FETCH_URL", url);
         } else if fetch {
@@ -267,6 +282,29 @@ pub fn run(args: &[String]) -> bool {
                 assert!(stderr.contains(
                     "startup_graph_native_link=verified role=Link label=Continue fragment=confirmed"
                 ));
+            }
+            if native_memory {
+                assert!(!stderr.contains("Error communicating with the memory profiler thread"));
+                let lines: Vec<_> = stderr
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("startup_graph_memory_report=verified "))
+                    .collect();
+                assert_eq!(lines.len(), 1, "expected one memory report verification");
+                let child_pid: u32 = lines[0]
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("child_pid="))
+                    .expect("missing child_pid in memory report")
+                    .parse()
+                    .unwrap();
+                if sandboxed {
+                    assert!(stderr.contains("startup_graph_memory_refusals=11 verified=true"));
+                    assert!(stdout.contains(&format!(
+                        "broker_pipe_owner={child_pid} client={child_pid} server_end=0 verified=true"
+                    )));
+                    assert!(
+                        stderr.contains(&format!("startup_graph_memory=verified pid={child_pid} "))
+                    );
+                }
             }
             assert!(stderr.contains(if document {
                 "document:ready"
@@ -503,9 +541,11 @@ pub fn run(args: &[String]) -> bool {
         assert!(unsafe { check_ipc_destination() });
     }
     let worker_services = if sandboxed && provider == Some("execute") {
+        let memory_relay = std::env::var("VOLTEIA_NATIVE_MEMORY").as_deref() == Ok("1");
         Some(windows_worker_resources::ChildServices::install(
             &mut content,
             worker_connection.unwrap(),
+            memory_relay,
             move || {
                 // SAFETY: only the serial resource relay advances and uses the next receipt.
                 unsafe {
@@ -1662,6 +1702,16 @@ pub fn forward(token: String, mode: &str) {
         })
     });
     let workers = mode.starts_with("payload-graph-execute-provider-");
+    let memory_relay =
+        workers && sandboxed && std::env::var("VOLTEIA_NATIVE_MEMORY").as_deref() == Ok("1");
+    let memory = memory_relay.then(|| {
+        let Content::ScriptEventLoop(info) = &content else {
+            panic!("Expected script graph")
+        };
+        windows_worker_resources::MemoryService::new(
+            info.initial_script_state.memory_profiler_sender.clone(),
+        )
+    });
     let services: windows_worker_resources::Services = Default::default();
     let document = mode.starts_with("payload-graph-document-") || (workers && sandboxed);
     let fetch = mode.starts_with("payload-graph-fetch-");
@@ -1705,7 +1755,9 @@ pub fn forward(token: String, mode: &str) {
                 return;
             }
             if workers && sandboxed {
-                windows_worker_resources::serve(input, output, requests, services, resource, fonts);
+                windows_worker_resources::serve(
+                    input, output, requests, services, resource, fonts, memory,
+                );
                 return;
             }
             for _ in 0..allocations {

@@ -12,7 +12,12 @@ use net_traits::blob_url_store::BlobURLStoreError;
 use net_traits::filemanager_thread::{FileManagerThreadMsg, GetTokenForFileReply};
 use net_traits::{BlobTokenRefreshRequest, BlobTokenRevocationRequest, CoreResourceMsg};
 use servo::accesskit::Uuid;
-use servo_base::generic_channel::{self, GenericSender, ReceiveError, TryReceiveError};
+use servo::profile_traits::mem::{
+    MemoryReportResult, ProcessReports, ProfilerChan, ProfilerMsg, Reporter, ReporterRequest,
+};
+use servo_base::generic_channel::{
+    self, GenericCallback, GenericSender, ReceiveError, TryReceiveError,
+};
 use servo_base::id::{PainterId, PipelineNamespaceId, PipelineNamespaceRequest};
 use servo_url::ImmutableOrigin;
 
@@ -28,7 +33,124 @@ const FONT_TEMPLATES: u8 = 6;
 const FONT_CHUNK: u8 = 7;
 const FONT_INSTANCE: u8 = 8;
 const FONT_REPLY_LIMIT: usize = 16 * MAX;
+const MEMORY_READY: u8 = 9;
+const MEMORY_POLL: u8 = 10;
+const MEMORY_BEGIN: u8 = 11;
+const MEMORY_CHUNK: u8 = 12;
+const MEMORY_REPLY_LIMIT: usize = 512 * MAX;
+const MAX_REPORTS: usize = 2048;
 pub type Services = Arc<Mutex<Option<BlobService>>>;
+
+pub struct MemoryService {
+    sender: ProfilerChan,
+    name: String,
+    pending: Arc<Mutex<Option<ReporterRequest>>>,
+    registered: bool,
+}
+
+impl MemoryService {
+    pub fn new(sender: ProfilerChan) -> Self {
+        check_process_report_refusals();
+        Self {
+            sender,
+            name: format!("system-content-proxy-{}", std::process::id()),
+            pending: Arc::new(Mutex::new(None)),
+            registered: false,
+        }
+    }
+
+    fn register(&mut self) {
+        assert!(!self.registered);
+        let slot = self.pending.clone();
+        let seen = Arc::new(AtomicBool::new(false));
+        let callback = GenericCallback::new(move |message| {
+            let request: ReporterRequest = message.expect("memory reporter request");
+            assert!(
+                !seen.swap(true, Ordering::AcqRel),
+                "Duplicate memory request"
+            );
+            *slot.lock().unwrap() = Some(request);
+        })
+        .unwrap();
+        self.sender.send(ProfilerMsg::RegisterReporter(
+            self.name.clone(),
+            Reporter(callback),
+        ));
+        self.registered = true;
+    }
+}
+
+impl Drop for MemoryService {
+    fn drop(&mut self) {
+        if self.registered {
+            self.sender
+                .send(ProfilerMsg::UnregisterReporter(self.name.clone()));
+            self.registered = false;
+        }
+    }
+}
+
+fn valid_process_reports(bytes: &[u8], expected_pid: u32) -> Option<ProcessReports> {
+    if bytes.is_empty() || bytes.len() > MEMORY_REPLY_LIMIT {
+        return None;
+    }
+    let reports: ProcessReports = serde_json::from_slice(bytes).ok()?;
+    if serde_json::to_vec(&reports).ok()?.as_slice() != bytes
+        || reports.pid != expected_pid
+        || reports.reports.is_empty()
+        || reports.reports.len() > MAX_REPORTS
+        || reports.reports.iter().any(|report| {
+            report.path.is_empty()
+                || report.path.len() > 16
+                || report.path.iter().any(|segment| segment.len() > 1024)
+        })
+    {
+        return None;
+    }
+    Some(reports)
+}
+
+fn check_process_report_refusals() {
+    use serde_json::{Value, json};
+    let sample = json!({
+        "pid": 1,
+        "reports": [{"path": ["test"], "kind": "NonExplicitSize", "size": 1}]
+    });
+    let encode = |value: Value| {
+        serde_json::to_vec(&serde_json::from_value::<ProcessReports>(value).unwrap()).unwrap()
+    };
+    let valid = encode(sample.clone());
+    assert!(valid_process_reports(&valid, 1).is_some());
+    let mut trailing = valid.clone();
+    trailing.push(b' ');
+    let mut unknown = valid[..valid.len() - 1].to_vec();
+    unknown.extend_from_slice(b",\"unknown\":0}");
+    for invalid in [
+        Vec::new(),
+        b"{".to_vec(),
+        vec![0; MEMORY_REPLY_LIMIT + 1],
+        trailing,
+        unknown,
+    ] {
+        assert!(valid_process_reports(&invalid, 1).is_none());
+    }
+    for (path, value) in [
+        ("/pid", json!(2)),
+        ("/reports", json!([])),
+        (
+            "/reports",
+            json!(vec![sample["reports"][0].clone(); MAX_REPORTS + 1]),
+        ),
+        ("/reports/0/path", json!([])),
+        ("/reports/0/path", json!(vec!["x"; 17])),
+        ("/reports/0/path", json!(["x".repeat(1025)])),
+    ] {
+        let mut invalid = sample.clone();
+        *invalid.pointer_mut(path).unwrap() = value;
+        assert!(valid_process_reports(&encode(invalid), 1).is_none());
+    }
+    eprintln!("startup_graph_memory_refusals=11 verified=true");
+}
 
 pub struct FontService {
     pub sender: GenericSender<SystemFontServiceMessage>,
@@ -212,10 +334,15 @@ impl Connection {
     fn request(&self, op: u8, payload: &[u8]) -> io::Result<Vec<u8>> {
         let mut connection = self.0.lock().unwrap();
         let (mut output, mut input) = connection.take().ok_or(io::ErrorKind::NotConnected)?;
-        let deadline = Instant::now() + DEADLINE;
+        let deadline = Instant::now()
+            + if op == MEMORY_BEGIN {
+                Duration::from_secs(2)
+            } else {
+                DEADLINE
+            };
         let mut exchange = |op, port, bytes: &[u8], size: Option<usize>| -> io::Result<Vec<u8>> {
             output.write_all(&frame(op, port, bytes))?;
-            wait_for_frame(&input, deadline)?;
+            wait_for_frame(&input, deadline.min(Instant::now() + DEADLINE))?;
             let mut reply = [0; FRAME];
             input.read_exact(&mut reply)?;
             let size = size
@@ -245,6 +372,20 @@ impl Connection {
                 )?);
             }
             reply
+        } else if op == MEMORY_BEGIN {
+            if payload.is_empty() || payload.len() > MEMORY_REPLY_LIMIT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            exchange(
+                op,
+                REQUEST_PORT,
+                &(payload.len() as u32).to_le_bytes(),
+                Some(0),
+            )?;
+            for chunk in payload.chunks(MAX) {
+                exchange(MEMORY_CHUNK, REQUEST_PORT, chunk, Some(0))?;
+            }
+            Vec::new()
         } else if op == ALLOCATE {
             assert!(payload.is_empty());
             exchange(ALLOCATE, REQUEST_PORT, &[], Some(0))?;
@@ -256,6 +397,8 @@ impl Connection {
                 payload,
                 match op {
                     REFRESH => Some(16),
+                    MEMORY_POLL => Some(1),
+                    MEMORY_READY => Some(0),
                     RELEASE | FONT_INSTANCE => None,
                     _ => Some(0),
                 },
@@ -280,8 +423,9 @@ pub fn serve(
     services: Services,
     resource: GenericSender<CoreResourceMsg>,
     fonts: Option<Arc<FontService>>,
+    mut memory: Option<MemoryService>,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(6);
+    let deadline = Instant::now() + Duration::from_secs(if memory.is_some() { 10 } else { 6 });
     let (mut allocated, mut refreshed, mut revoked) = (0, 0, 0);
     let mut released = false;
     let mut disconnected = false;
@@ -289,7 +433,12 @@ pub fn serve(
     let mut font_reply = None;
     let mut issued_fonts = Vec::new();
     let mut font_instances = 0;
-    for _ in 0..128 {
+    let (mut non_memory_ops, mut memory_polls, mut memory_chunks) = (0usize, 0usize, 0usize);
+    let mut memory_pid: Option<u32> = None;
+    let mut memory_request: Option<ReporterRequest> = None;
+    let mut memory_reply: Option<(Vec<u8>, usize)> = None;
+    let mut memory_reported = false;
+    for _ in 0..2048 {
         match wait_for_frame(&input, deadline) {
             Ok(()) => (),
             Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {
@@ -301,7 +450,82 @@ pub fn serve(
         let mut command = [0; FRAME];
         input.read_exact(&mut command).unwrap();
         assert!(font_reply.is_none() || command[0] == FONT_CHUNK);
+        assert!(memory_reply.is_none() || command[0] == MEMORY_CHUNK);
+        if !matches!(command[0], MEMORY_POLL | MEMORY_CHUNK) {
+            non_memory_ops += 1;
+            assert!(
+                non_memory_ops <= 128,
+                "Worker service operation limit reached"
+            );
+        }
         let reply = match command[0] {
+            MEMORY_READY => {
+                let service = memory.as_mut().expect("Unregistered memory service");
+                assert!(memory_pid.is_none());
+                let pid = u32::from_le_bytes(command[9..13].try_into().unwrap());
+                assert_eq!(
+                    command,
+                    frame(MEMORY_READY, REQUEST_PORT, &pid.to_le_bytes())
+                );
+                assert!(pid != 0 && pid != std::process::id());
+                // The runner binds this PID to the kernel-observed broker peer.
+                service.register();
+                memory_pid = Some(pid);
+                frame(OK, REQUEST_PORT, &[])
+            }
+            MEMORY_POLL => {
+                let service = memory.as_ref().expect("Unregistered memory service");
+                assert!(memory_pid.is_some() && memory_polls < 1024);
+                assert_eq!(command, frame(MEMORY_POLL, REQUEST_PORT, &[]));
+                memory_polls += 1;
+                let ready = if memory_request.is_none() && !memory_reported {
+                    if let Some(request) = service.pending.lock().unwrap().take() {
+                        memory_request = Some(request);
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                frame(OK, REQUEST_PORT, &[ready])
+            }
+            MEMORY_BEGIN => {
+                assert!(memory_request.is_some() && !memory_reported);
+                let total = u32::from_le_bytes(command[9..13].try_into().unwrap()) as usize;
+                assert_eq!(
+                    command,
+                    frame(MEMORY_BEGIN, REQUEST_PORT, &(total as u32).to_le_bytes())
+                );
+                assert!(total > 0 && total <= MEMORY_REPLY_LIMIT);
+                memory_reply = Some((Vec::with_capacity(total), total));
+                frame(OK, REQUEST_PORT, &[])
+            }
+            MEMORY_CHUNK => {
+                let size = u32::from_le_bytes(command[5..9].try_into().unwrap()) as usize;
+                assert!(size > 0 && size <= MAX);
+                let payload = &command[9..9 + size];
+                assert_eq!(command, frame(MEMORY_CHUNK, REQUEST_PORT, payload));
+                memory_chunks += 1;
+                assert!(memory_chunks <= MEMORY_REPLY_LIMIT.div_ceil(MAX));
+                let (buf, total) = memory_reply.as_mut().expect("No pending memory report");
+                assert_eq!(size, (*total - buf.len()).min(MAX));
+                buf.extend_from_slice(payload);
+                if buf.len() == *total {
+                    let bytes = buf.len();
+                    let pid = memory_pid.unwrap();
+                    let reports =
+                        valid_process_reports(buf, pid).expect("Invalid child memory report");
+                    let count = reports.reports.len();
+                    memory_request.take().unwrap().reports_channel.send(reports);
+                    memory_reply = None;
+                    memory_reported = true;
+                    eprintln!(
+                        "startup_graph_memory=verified pid={pid} reports={count} bytes={bytes}"
+                    );
+                }
+                frame(OK, REQUEST_PORT, &[])
+            }
             FONT_TEMPLATES => {
                 let size = u32::from_le_bytes(command[5..9].try_into().unwrap()) as usize;
                 assert!(size <= MAX && font_requests < 8);
@@ -515,6 +739,14 @@ pub fn serve(
     );
     assert_eq!(allocated, 2);
     assert!(font_reply.is_none());
+    assert!(memory_reply.is_none());
+    if memory.is_some() {
+        assert!(
+            memory_pid.is_some() && memory_reported,
+            "Child memory report was not delivered"
+        );
+        drop(memory);
+    }
     if fonts.is_some() {
         assert!(font_requests > 0 && font_instances > 0);
         eprintln!(
@@ -536,6 +768,7 @@ impl ChildServices {
     pub fn install(
         content: &mut servo_constellation::UnprivilegedContent,
         connection: Arc<Connection>,
+        memory_relay: bool,
         mut advance: impl FnMut() + Send + 'static,
     ) -> Self {
         let native = content.prefs().accessibility_enabled;
@@ -551,6 +784,7 @@ impl ChildServices {
         let (revoke, revocations) = generic_channel::ipc_channel().unwrap();
         let resource_connection = connection.clone();
         let font_connection = connection.clone();
+        let memory_connection = connection.clone();
         let token_senders = (refresh.clone(), revoke.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -715,6 +949,55 @@ impl ChildServices {
                         }
                     }
                 }
+            }));
+        }
+        if memory_relay {
+            let (prof_tx, prof_rx) = generic_channel::ipc_channel().unwrap();
+            info.initial_script_state.memory_profiler_sender = ProfilerChan(prof_tx.clone());
+            let stopped = stop.clone();
+            let profiler_thread = std::thread::spawn(move || {
+                profile::mem::Profiler::new(prof_rx).start();
+            });
+            threads.push(std::thread::spawn(move || {
+                memory_connection
+                    .request(MEMORY_READY, &std::process::id().to_le_bytes())
+                    .unwrap();
+                let mut reported = false;
+                while !stopped.load(Ordering::Acquire) {
+                    if !reported {
+                        match memory_connection.request(MEMORY_POLL, &[]) {
+                            Ok(reply) if reply == [0] => (),
+                            Ok(reply) if reply == [1] => {
+                                let (cb, rx) = GenericCallback::new_blocking().unwrap();
+                                prof_tx.send(ProfilerMsg::Report(cb)).unwrap();
+                                let result: MemoryReportResult =
+                                    rx.try_recv_timeout(Duration::from_secs(2)).unwrap_or_else(
+                                        |_| panic!("Child memory report timeout or disconnect"),
+                                    );
+                                assert_eq!(result.results.len(), 1);
+                                let report = result.results.into_iter().next().unwrap();
+                                assert_eq!(report.pid, std::process::id());
+                                assert!(
+                                    !report.reports.is_empty()
+                                        && report.reports.len() <= MAX_REPORTS
+                                );
+                                let payload = serde_json::to_vec(&ProcessReports {
+                                    pid: report.pid,
+                                    reports: report.reports,
+                                })
+                                .unwrap();
+                                memory_connection.request(MEMORY_BEGIN, &payload).unwrap();
+                                reported = true;
+                            }
+                            Ok(other) => panic!("Unexpected memory poll reply: {other:?}"),
+                            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => break,
+                            Err(error) => panic!("Memory poll pipe: {error:?}"),
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                let _ = prof_tx.send(ProfilerMsg::Exit);
+                profiler_thread.join().unwrap();
             }));
         }
         Self { stop, threads }
