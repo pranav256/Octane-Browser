@@ -1,4 +1,4 @@
-Octane bundles the unmodified uBlock Origin Chromium extension, version 1.77.4.
+Volteia bundles the unmodified uBlock Origin Chromium extension, version 1.77.4.
 Copyright Raymond Hill and the uBlock Origin contributors.
 License: GNU General Public License, version 3 or later; see UBLOCK-LICENSE.txt.
 All notices and third-party licenses inside the upstream archive are retained.
@@ -11,6 +11,6 @@ https://github.com/gorhill/uBlock/releases/download/1.77.4/uBlock0_1.77.4.chromi
 SHA256: fe5c6ed9c6edfaf0dce1cff875b2629f647be40b8ac571c1a5f8fece8d22e5c4
 
 uBlock Origin runs as a separate browser extension on WebView2. It is not a
-Rust reimplementation, and Octane is not affiliated with the uBlock project.
+Rust reimplementation, and Volteia is not affiliated with the uBlock project.
 Its filter-list updates and filtering behavior are managed by uBlock Origin.
-The extension version is pinned; extension-code updates require an Octane update.
+The extension version is pinned; extension-code updates require an Volteia update.

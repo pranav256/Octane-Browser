@@ -37,6 +37,14 @@ class ReceiptTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.reject({**self.receipt, **change})
 
+    def test_rebranded_kit_requires_matching_names(self):
+        for receipt in (self.kit["verified"]["receipt"], self.receipt):
+            for check in receipt["checks"][:2]:
+                check["name"] = "volteia-entry-native.exe"
+        validate(self.receipt, self.kit)
+        self.receipt["checks"][0]["name"] = "octane-entry-native.exe"
+        self.reject(self.receipt)
+
     def test_checks(self):
         checks = self.receipt["checks"]
         for changed in (

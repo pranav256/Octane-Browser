@@ -20,22 +20,22 @@ fn main() {
     assert_eq!(
         String::from_utf8_lossy(&head.stdout).trim(),
         SERVO_REVISION,
-        "Servo checkout does not match the Octane engine pin"
+        "Servo checkout does not match the Volteia engine pin"
     );
-    println!("cargo:rustc-env=OCTANE_SERVO_REVISION={SERVO_REVISION}");
+    println!("cargo:rustc-env=VOLTEIA_SERVO_REVISION={SERVO_REVISION}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         println!("cargo:rustc-link-arg=/export:NvOptimusEnablement");
         println!("cargo:rustc-link-arg=/export:AmdPowerXpressRequestHighPerformance");
-        println!("cargo:rerun-if-changed=resources/octane.rc");
-        println!("cargo:rerun-if-changed=resources/octane.ico");
+        println!("cargo:rerun-if-changed=resources/volteia.rc");
+        println!("cargo:rerun-if-changed=resources/volteia.ico");
         let resource =
-            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("octane.res");
+            std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("volteia.res");
         let status = std::process::Command::new("llvm-rc.exe")
             .args(["/no-preprocess", "/I", "resources", "/FO"])
             .arg(&resource)
-            .arg("resources/octane.rc")
+            .arg("resources/volteia.rc")
             .status()
-            .expect("Compile the Octane Windows icon with LLVM");
+            .expect("Compile the Volteia Windows icon with LLVM");
         assert!(status.success(), "Windows icon resource compilation failed");
         println!("cargo:rustc-link-arg={}", resource.display());
     }

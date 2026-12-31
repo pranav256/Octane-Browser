@@ -147,18 +147,18 @@ fn inherited_child(args: &[OsString]) -> u8 {
     let parent: u32 = args[1].to_str().unwrap().parse().unwrap();
     for handle in [0, usize::MAX] {
         assert!(invalid_handle(
-            &IpcSender::<Bootstrap>::connect(format!("octane-inherited:{handle}:{parent}"))
+            &IpcSender::<Bootstrap>::connect(format!("volteia-inherited:{handle}:{parent}"))
                 .unwrap_err()
         ));
     }
-    for malformed in ["octane-inherited:broken", "octane-inherited:overflow:0"] {
+    for malformed in ["volteia-inherited:broken", "volteia-inherited:overflow:0"] {
         assert!(invalid_handle(
             &IpcSender::<Bootstrap>::connect(malformed.to_owned()).unwrap_err()
         ));
     }
     let handle = endpoint.split(':').nth(1).unwrap();
     assert!(denied(
-        &IpcSender::<Bootstrap>::connect(format!("octane-inherited:{handle}:{}", parent + 1))
+        &IpcSender::<Bootstrap>::connect(format!("volteia-inherited:{handle}:{}", parent + 1))
             .unwrap_err()
     ));
     let bootstrap = IpcSender::<Bootstrap>::connect(endpoint.to_owned()).unwrap();

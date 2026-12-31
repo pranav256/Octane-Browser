@@ -137,7 +137,7 @@ def main() -> int:
     if not owner.startswith("S-1-"):
         raise ValueError("Unexpected user SID")
     print(run("rustc", "-V"), probe.name if child_endpoints or channels or engine else ipc.name, flush=True)
-    with tempfile.TemporaryDirectory(prefix="octane-appcontainer-") as folder:
+    with tempfile.TemporaryDirectory(prefix="volteia-appcontainer-") as folder:
         root = Path(folder)
         obj = root / "launcher.obj"
         exe = root / "probe.exe"

@@ -8,8 +8,8 @@ param(
 $ErrorActionPreference = 'Stop'
 $inventory = @(Get-CimInstance Win32_Process)
 if (-not $RootProcess) {
-    $candidates = @($inventory | Where-Object { $_.Name -eq 'octane-browser.exe' -and $_.CommandLine -notmatch '--mcp' })
-    if ($candidates.Count -ne 1) { throw 'Select the running browser with -RootProcess <PID>; no single Octane window was found.' }
+    $candidates = @($inventory | Where-Object { $_.Name -eq 'volteia-browser.exe' -and $_.CommandLine -notmatch '--mcp' })
+    if ($candidates.Count -ne 1) { throw 'Select the running browser with -RootProcess <PID>; no single Volteia window was found.' }
     $RootProcess = [int]$candidates[0].ProcessId
 }
 $root = $inventory | Where-Object ProcessId -eq $RootProcess | Select-Object -First 1

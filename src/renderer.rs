@@ -18,8 +18,8 @@ use url::Url;
 
 use crate::desktop::Message;
 
-const CHROME_URL: &str = "http://octane.invalid/chrome";
-const CHROME_PREFIX: &str = "octane-chrome:";
+const CHROME_URL: &str = "http://volteia.invalid/chrome";
+const CHROME_PREFIX: &str = "volteia-chrome:";
 
 #[derive(Clone, Copy)]
 pub struct Rect {
@@ -146,7 +146,7 @@ impl WebViewDelegate for Delegate {
 
     fn request_navigation(&self, _: WebView, request: NavigationRequest) {
         let allowed = if self.tab.is_some() {
-            !self.pages_blocked.get() && octane::engine::navigation_allowed(request.url.as_str())
+            !self.pages_blocked.get() && volteia::engine::navigation_allowed(request.url.as_str())
         } else {
             request.url.as_str() == CHROME_URL
         };
@@ -164,7 +164,7 @@ impl WebViewDelegate for Delegate {
     fn show_console_message(&self, _: WebView, _: ConsoleLogLevel, message: String) {
         if self.tab.is_none()
             && let Some(command) = message.strip_prefix(CHROME_PREFIX)
-            && command.len() <= octane::bridge::MAX_FRAME
+            && command.len() <= volteia::bridge::MAX_FRAME
         {
             let _ = self.proxy.send_event(Message::Ui(command.into()));
         }
@@ -218,11 +218,11 @@ impl Surface {
         bounds: Rect,
         scale: f64,
     ) -> Result<Self, String> {
-        let html = tab.is_none().then(octane::engine::chrome_html);
+        let html = tab.is_none().then(volteia::engine::chrome_html);
         let html = html.map(|html| {
             html.replace(
                 "<script>",
-                "<script>window.ipc={postMessage:message=>console.log('octane-chrome:'+message)};",
+                "<script>window.ipc={postMessage:message=>console.log('volteia-chrome:'+message)};",
             )
         });
         let context = Rc::new(engine.context.offscreen_context(PhysicalSize::new(

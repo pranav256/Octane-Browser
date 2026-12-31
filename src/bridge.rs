@@ -67,7 +67,7 @@ impl Host {
             .open(dir.join("instance.lock"))
             .map_err(|e| e.to_string())?;
         lock.try_lock()
-            .map_err(|_| "This profile is already open in another Octane window.")?;
+            .map_err(|_| "This profile is already open in another Volteia window.")?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).map_err(|e| e.to_string())?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
         let token: String = rand::random::<[u8; 32]>()
@@ -141,7 +141,7 @@ impl Drop for Host {
 pub fn call(dir: &Path, action: Action) -> Outcome {
     validate(&action)?;
     let bytes = fs::read(dir.join("control.json"))
-        .map_err(|_| "Octane is not running with this profile. Open the browser first.")?;
+        .map_err(|_| "Volteia is not running with this profile. Open the browser first.")?;
     if bytes.len() > 4096 {
         return Err("Invalid local connection file.".into());
     }
@@ -151,7 +151,7 @@ pub fn call(dir: &Path, action: Action) -> Outcome {
         return Err("Refusing a non-local or invalid browser connection.".into());
     }
     let mut stream = TcpStream::connect_timeout(&connection.address, Duration::from_secs(2))
-        .map_err(|_| "Cannot reach Octane. Reopen the browser with this profile.")?;
+        .map_err(|_| "Cannot reach Volteia. Reopen the browser with this profile.")?;
     stream
         .set_read_timeout(Some(Duration::from_secs(95)))
         .map_err(|e| e.to_string())?;

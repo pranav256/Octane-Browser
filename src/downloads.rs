@@ -542,7 +542,7 @@ mod tests {
     fn clearing_the_list_keeps_live_transfers_and_never_deletes_files() {
         let manager = Manager::new(|| {});
         let path =
-            std::env::temp_dir().join(format!("octane-download-test-{}", rand::random::<u64>()));
+            std::env::temp_dir().join(format!("volteia-download-test-{}", rand::random::<u64>()));
         std::fs::write(&path, b"keep this file").unwrap();
         for (id, state) in [
             (1, "choosing"),

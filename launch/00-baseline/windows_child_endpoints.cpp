@@ -145,7 +145,7 @@ static int child(int argc, wchar_t **argv)
     }
     if (std::wcscmp(argv[6], L"disconnect") == 0)
         return 0;
-    const std::wstring name = LR"(\\.\pipe\LOCAL\Octane.Export.)" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring name = LR"(\\.\pipe\LOCAL\Volteia.Export.)" + std::to_wstring(GetCurrentProcessId());
     HANDLE server = CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX,
                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
                                      1, 4096, 4096, 0, nullptr);

@@ -46,7 +46,7 @@ def prepare_ipc_package(source: Path, package: Path, inherited: bool, brokered: 
         entry = b"    pub fn connect(name: String) -> Result<OsIpcSender, WinError> {" + newline
         hook = '''
         // Test-only adoption of one identity-checked inherited endpoint.
-        if let Some(value) = name.strip_prefix("octane-inherited:") {
+        if let Some(value) = name.strip_prefix("volteia-inherited:") {
             let (handle, parent) = value.split_once(':').unwrap_or(("", ""));
             extern "C" { fn take_inherited_ipc(handle: usize, parent: u32) -> usize; }
             let handle = unsafe { take_inherited_ipc(handle.parse().unwrap_or(0), parent.parse().unwrap_or(0)) };
@@ -249,7 +249,7 @@ def main() -> int:
     owner = next(csv.reader([run("whoami.exe", "/user", "/fo", "csv", "/nh")]))[1]
     if not owner.startswith("S-1-"):
         raise ValueError("Unexpected user SID")
-    with tempfile.TemporaryDirectory(prefix="octane-ipc-namespace-") as folder:
+    with tempfile.TemporaryDirectory(prefix="volteia-ipc-namespace-") as folder:
         root = Path(folder)
         package = root / "ipc-channel"
         prepare_ipc_package(source, package, inherited, brokered)
@@ -257,7 +257,7 @@ def main() -> int:
         print(run("rustc", "-V"), flush=True)
         print(run("rustc", "--crate-name", "ipc_channel", "--crate-type=rlib", "--edition=2021",
                   package / "src/lib.rs", "--cfg", 'feature="default"', "-L", f"dependency={deps}",
-                  *dependencies, "-C", "metadata=octane_local_namespace", "-o", local), flush=True)
+                  *dependencies, "-C", "metadata=volteia_local_namespace", "-o", local), flush=True)
         obj = root / "launcher.obj"
         run("clang-cl.exe", "/nologo", "/std:c++20", "/W4", "/WX", "/EHsc", "/MD",
             *(["/DINHERITED_IPC_PROBE"] if inherited else []),

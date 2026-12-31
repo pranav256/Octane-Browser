@@ -3,7 +3,7 @@ import unittest
 from io import BytesIO
 from zipfile import ZipFile
 
-from check_octane_release import TOOLS, load, validate
+from check_volteia_release import TOOLS, load, validate
 
 
 def digest(data):
@@ -21,7 +21,7 @@ def package(files):
 class ReleaseReceiptTests(unittest.TestCase):
     def setUp(self):
         self.files = {
-            "octane-browser.exe": b"app",
+            "volteia-browser.exe": b"app",
             "msvcp140.dll": b"cpp",
             "vcruntime140.dll": b"runtime",
             "vcruntime140_1.dll": b"runtime1",
@@ -30,9 +30,9 @@ class ReleaseReceiptTests(unittest.TestCase):
         hashes = {name: digest(content) for name, content in self.files.items()}
         self.stage = {
             "file_hashes": hashes,
-            "binary_sha256": hashes["octane-browser.exe"],
+            "binary_sha256": hashes["volteia-browser.exe"],
             "zip_sha256": digest(self.archive),
-            "version": "Octane 0.1.0 (Servo checkout test)",
+            "version": "Volteia 0.1.0 (Servo checkout test)",
         }
         self.receipt = {
             "schema": 1,

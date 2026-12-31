@@ -1,4 +1,4 @@
-use octane::{
+use volteia::{
     memory::{self, Activity},
     protection,
 };
@@ -17,7 +17,7 @@ use wry::WebViewBuilderExtWindows;
 use wry::{PageLoadEvent, WebContext, WebViewBuilder};
 
 const TABS: usize = 8;
-const PAGE: &str = r#"<!doctype html><title>Octane memory fixture</title><h1>Memory fixture</h1><label>Draft<input id="draft" value="Keep this draft"></label><script>window.octanePayload=new Uint8Array(12*1024*1024);window.octanePayload.fill(37);</script>"#;
+const PAGE: &str = r#"<!doctype html><title>Volteia memory fixture</title><h1>Memory fixture</h1><label>Draft<input id="draft" value="Keep this draft"></label><script>window.volteiaPayload=new Uint8Array(12*1024*1024);window.volteiaPayload.fill(37);</script>"#;
 
 #[derive(Debug)]
 enum Signal {
@@ -40,12 +40,12 @@ fn main() {
     );
     let saving = mode != "baseline";
     let blocking = mode == "saving-blocker";
-    let root = std::env::temp_dir().join(format!("octane-memory-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("volteia-memory-{}", std::process::id()));
     println!("Profile: {}", root.display());
     let event_loop = EventLoopBuilder::<Signal>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
-        .with_title("Octane isolated memory probe")
+        .with_title("Volteia isolated memory probe")
         .build(&event_loop)
         .unwrap();
     let mut context = WebContext::new(Some(root.join("pages")));
@@ -55,7 +55,7 @@ fn main() {
     #[cfg(windows)]
     let builder = builder.with_browser_extensions_enabled(blocking);
     let chrome = builder
-        .with_html(octane::engine::chrome_html())
+        .with_html(volteia::engine::chrome_html())
         .with_visible(false)
         .build_as_child(&window)
         .unwrap();
@@ -107,10 +107,10 @@ fn main() {
             Event::UserEvent(Signal::ProtectionLoaded) => {
                 if let Some(checker)=&checker {checker.evaluate_script(protection::READINESS_SCRIPT).unwrap();}
             }
-            Event::UserEvent(Signal::ProtectionTitle(title)) if title=="OCTANE_PROTECTION_READY" => {
+            Event::UserEvent(Signal::ProtectionTitle(title)) if title=="VOLTEIA_PROTECTION_READY" => {
                 checker=None;retry=None;proxy.send_event(Signal::Start).unwrap();
             }
-            Event::UserEvent(Signal::ProtectionTitle(title)) if title=="OCTANE_PROTECTION_RETRY" => {retry=Some(Instant::now()+Duration::from_millis(250));}
+            Event::UserEvent(Signal::ProtectionTitle(title)) if title=="VOLTEIA_PROTECTION_RETRY" => {retry=Some(Instant::now()+Duration::from_millis(250));}
             Event::UserEvent(Signal::Start) => {
                 for id in 0..TABS {
                     let sender=proxy.clone();
@@ -124,7 +124,7 @@ fn main() {
             }
             Event::UserEvent(Signal::Loaded(id))=>{
                 let sender=proxy.clone();
-                pages[id].evaluate_script_with_callback(&format!("document.getElementById('draft').value='{}';window.octanePayload[1024]=91;true",marker),move|raw|{let _=sender.send_event(Signal::Prepared(id,raw=="true"));}).unwrap();
+                pages[id].evaluate_script_with_callback(&format!("document.getElementById('draft').value='{}';window.volteiaPayload[1024]=91;true",marker),move|raw|{let _=sender.send_event(Signal::Prepared(id,raw=="true"));}).unwrap();
             }
             Event::UserEvent(Signal::Prepared(id,success))=>{
                 assert!(success,"Failed to prepare live page state");
@@ -146,7 +146,7 @@ fn main() {
                 for page in &pages {
                     if saving{memory::apply(page,Activity::Foreground,|_|{}).unwrap();}
                     let sender=proxy.clone();
-                    page.evaluate_script_with_callback(&format!("document.getElementById('draft').value==='{}' && window.octanePayload.length===12*1024*1024 && window.octanePayload[1024]===91",marker),move|raw|{let _=sender.send_event(Signal::Verified(raw=="true"));}).unwrap();
+                    page.evaluate_script_with_callback(&format!("document.getElementById('draft').value==='{}' && window.volteiaPayload.length===12*1024*1024 && window.volteiaPayload[1024]===91",marker),move|raw|{let _=sender.send_event(Signal::Verified(raw=="true"));}).unwrap();
                 }
             }
             Event::UserEvent(Signal::Verified(success))=>{

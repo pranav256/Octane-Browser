@@ -6,8 +6,8 @@
       new Promise(resolve => setTimeout(resolve, 1500)),
     ]);
     document.title = lists?.available
-      ? 'OCTANE_PROTECTION_READY' : 'OCTANE_PROTECTION_RETRY';
+      ? 'VOLTEIA_PROTECTION_READY' : 'VOLTEIA_PROTECTION_RETRY';
   } catch {
-    document.title = 'OCTANE_PROTECTION_RETRY';
+    document.title = 'VOLTEIA_PROTECTION_RETRY';
   }
 })();

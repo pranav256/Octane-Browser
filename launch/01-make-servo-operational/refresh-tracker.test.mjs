@@ -8,7 +8,7 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 function fixture(t, index = {}) {
-  const dir = fs.mkdtempSync(join(tmpdir(), 'octane-tracker-'));
+  const dir = fs.mkdtempSync(join(tmpdir(), 'volteia-tracker-'));
   const script = join(dir, 'refresh-tracker.mjs');
   const file = join(dir, 'tracker-index.json');
   fs.copyFileSync(new URL('./refresh-tracker.mjs', import.meta.url), script);
@@ -59,6 +59,31 @@ test('reconcile only the mismatched inventory and keep unlisted records', async 
   } finally {
     process.exitCode = original;
   }
+});
+
+test('rename preserves repository inventory, review state and previous URLs', async t => {
+  const previous = 'pranav256/Octane-Browser';
+  const repository = 'pranav256/Volteia';
+  const updatedAt = '2026-12-29T00:00:00Z';
+  const old = { kind: 'pullRequests', url: 'https://github.com/' + previous + '/pull/1',
+    title: 'Retained work', state: 'CLOSED', isDraft: false, updatedAt, disposition: 'reviewed' };
+  const { script, file } = fixture(t, { [previous]: { items: { 1: old }, watermark: updatedAt, complete: true } });
+  const empty = { nodes: [], totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null } };
+  t.mock.method(childProcess, 'execFileSync', (_, args) => {
+    const result = { issues: empty, pullRequests: empty };
+    if (args.at(-1).includes('name:"Volteia"')) {
+      result.pullRequests = { ...empty, totalCount: 1,
+        nodes: [{ ...old, number: 1, url: 'https://github.com/' + repository + '/pull/1' }] };
+    }
+    return JSON.stringify({ data: { repository: result } });
+  });
+  syncBuiltinESMExports();
+  await import(pathToFileURL(script));
+  const result = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(result[previous], undefined);
+  assert.deepEqual(result[repository].previousRepositories, [previous]);
+  assert.equal(result[repository].items[1].disposition, 'reviewed');
+  assert.deepEqual(result[repository].items[1].previousUrls, [old.url]);
 });
 
 for (const [name, code, failures] of [

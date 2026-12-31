@@ -22,7 +22,7 @@ impl WebViewDelegate for Updates {
 // Servo initializes process-global options once, even when libtest runs serially.
 #[cfg(test)]
 pub(crate) fn in_fresh_process(run: impl FnOnce()) {
-    const CHILD: &str = "OCTANE_NATIVE_ACCESSIBILITY_CHILD";
+    const CHILD: &str = "VOLTEIA_NATIVE_ACCESSIBILITY_CHILD";
     let thread = std::thread::current();
     let name = thread.name().unwrap();
     if std::env::var(CHILD).as_deref() == Ok(name) {
@@ -108,7 +108,7 @@ pub(crate) fn verify_text_entry(multiprocess: bool) {
             offline.clone(),
         )
     };
-    let expected = start.join("submit?other=&q=octane").unwrap();
+    let expected = start.join("submit?other=&q=volteia").unwrap();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let context = Rc::new(SoftwareRenderingContext::new(PhysicalSize::new(640, 480)).unwrap());
     context.make_current().unwrap();
@@ -146,7 +146,7 @@ pub(crate) fn verify_text_entry(multiprocess: bool) {
                 "<!doctype html><form action='/submit'><input name=other aria-label='Other'><input type=text name=q aria-label='Query'><input disabled aria-label='Locked'><input readonly aria-label='Read only'><input type=submit></form>"
             }
             "/favicon.ico" => "",
-            "/submit?other=&q=octane" => {
+            "/submit?other=&q=volteia" => {
                 assert!(typed && !submitted);
                 submitted = true;
                 "<!doctype html><p>Confirmed</p><form action='/button'><button name=confirm value=yes aria-label='Confirm action'>Continue</button><button disabled formaction='/disabled'>Unavailable</button></form>"
@@ -195,7 +195,7 @@ pub(crate) fn verify_text_entry(multiprocess: bool) {
             if !typed && target == Some((update.tree_id, update.focus)) {
                 assert_eq!(view.url().as_ref(), Some(&start));
                 typed = true;
-                for key in "octane"
+                for key in "volteia"
                     .chars()
                     .map(|c| Key::Character(c.to_string()))
                     .chain([Key::Named(NamedKey::Enter)])
@@ -259,7 +259,7 @@ pub(crate) fn verify_text_entry(multiprocess: bool) {
                         Some(&start.join("button?confirm=yes").unwrap())
                     );
                     println!(
-                        "Query focused; GET /submit?other=&q=octane; disabled click: no navigation for 500ms; native button click GET /button?confirm=yes; Button confirmed"
+                        "Query focused; GET /submit?other=&q=volteia; disabled click: no navigation for 500ms; native button click GET /button?confirm=yes; Button confirmed"
                     );
                     return;
                 } else if submitted

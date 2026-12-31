@@ -1,6 +1,6 @@
 use url::Url;
 
-pub const HOME: &str = "octane://newtab";
+pub const HOME: &str = "volteia://newtab";
 pub const SEARCH_ENGINES: &[&str] = &[
     "duckduckgo",
     "brave",
@@ -13,19 +13,19 @@ pub const SEARCH_ENGINES: &[&str] = &[
 pub fn chrome_html() -> String {
     include_str!("../ui/index.html")
         .replace(
-            "/*OCTANE_CSS*/",
+            "/*VOLTEIA_CSS*/",
             &format!(
                 "{}\n{}",
                 include_str!("../ui/chrome.css"),
                 include_str!("../ui/features.css")
             ),
         )
-        .replace("/*OCTANE_ICONS*/", include_str!("../ui/icons.json"))
+        .replace("/*VOLTEIA_ICONS*/", include_str!("../ui/icons.json"))
         .replace(
-            "/*OCTANE_LOGO*/",
-            include_str!("../resources/octane-logo.svg"),
+            "/*VOLTEIA_LOGO*/",
+            include_str!("../resources/volteia-logo.svg"),
         )
-        .replace("/*OCTANE_JS*/", include_str!("../ui/chrome.js"))
+        .replace("/*VOLTEIA_JS*/", include_str!("../ui/chrome.js"))
 }
 
 pub fn web_url(value: &str) -> Result<String, String> {
@@ -51,7 +51,7 @@ pub fn address(value: &str) -> Result<String, String> {
 
 pub fn address_with_search(value: &str, search: &str) -> Result<String, String> {
     let value = value.trim();
-    if value.is_empty() || value == HOME {
+    if value.is_empty() || value == HOME || value == "octane://newtab" {
         return Ok(HOME.into());
     }
     if value.contains("://") {
@@ -125,6 +125,7 @@ mod tests {
             "https://duckduckgo.com/?q=privacy+first"
         );
         assert_eq!(address("").unwrap(), HOME);
+        assert_eq!(address("octane://newtab").unwrap(), HOME);
     }
 
     #[test]

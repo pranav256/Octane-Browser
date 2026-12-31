@@ -63,8 +63,8 @@ def probe(exe, clip, output):
     data = clip.read_bytes()
     if output.exists():
         raise FileExistsError(output)
-    if exe.name.lower() not in {"servoshell.exe", "octane-browser.exe"}:
-        raise ValueError("Expected Servo or Octane")
+    if exe.name.lower() not in {"servoshell.exe", "volteia-browser.exe"}:
+        raise ValueError("Expected Servo or Volteia")
     event = threading.Event()
     report = {
         "executable": exe.name,
@@ -98,7 +98,7 @@ def probe(exe, clip, output):
                 event.set()
 
     with (
-        tempfile.TemporaryDirectory(prefix="octane-video-") as directory,
+        tempfile.TemporaryDirectory(prefix="volteia-video-") as directory,
         ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http,
     ):
         work = Path(directory)
@@ -122,7 +122,7 @@ def probe(exe, clip, output):
         }
         env.update(
             PATH=os.environ["SystemRoot"] + "\\System32;" + os.environ["SystemRoot"],
-            OCTANE_PROFILE_DIR=str(profile),
+            VOLTEIA_PROFILE_DIR=str(profile),
             GST_REGISTRY=str(work / "registry.bin"),
             GST_PLUGIN_SYSTEM_PATH_1_0="",
             GST_PLUGIN_PATH_1_0="",

@@ -7,14 +7,14 @@
   const frameDocument = path => {
     let doc = document;
     for (const frameRef of path || []) {
-      const frame = Array.from(doc.querySelectorAll('iframe,frame')).find(el => el.getAttribute('data-octane-frame-ref') === frameRef);
+      const frame = Array.from(doc.querySelectorAll('iframe,frame')).find(el => el.getAttribute('data-volteia-frame-ref') === frameRef);
       doc = frame?.contentDocument;
       if (!doc) return null;
     }
     return doc;
   };
   const doc = frameDocument(expected?.framePath);
-  const el = doc && Array.from(doc.querySelectorAll('[data-octane-ref]')).find(candidate => candidate.getAttribute('data-octane-ref') === args.reference);
+  const el = doc && Array.from(doc.querySelectorAll('[data-volteia-ref]')).find(candidate => candidate.getAttribute('data-volteia-ref') === args.reference);
   if (!el || !el.getClientRects().length || getComputedStyle(el).visibility === 'hidden' || el.disabled) return {error:'Element is no longer available. Read the page again.'};
   const labelled = el.getAttribute('aria-labelledby');
   const fromIds = labelled && labelled.split(/\s+/).map(id => doc.getElementById(id)?.innerText).filter(Boolean).join(' ');
@@ -33,15 +33,15 @@
     const prototype = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(prototype,'value').set;
     el.focus(); setter.call(el,args.text); el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
-    el.removeAttribute('data-octane-ref');
+    el.removeAttribute('data-volteia-ref');
     return {status:'field_filled',label};
   }
   if (select) {
     el.value = args.value; el.dispatchEvent(new Event('input',{bubbles:true})); el.dispatchEvent(new Event('change',{bubbles:true}));
-    el.removeAttribute('data-octane-ref');
+    el.removeAttribute('data-volteia-ref');
     return {status:'option_selected',label,value:el.value};
   }
   if (el.tagName === 'A') { try { const url = new URL(el.href); if (!['http:','https:'].includes(url.protocol) || url.username || url.password) return {error:'Non-web link is blocked.'}; } catch { return {error:'Invalid link.'}; } }
-  el.scrollIntoView({block:'center'}); el.removeAttribute('data-octane-ref'); el.click();
+  el.scrollIntoView({block:'center'}); el.removeAttribute('data-volteia-ref'); el.click();
   return {status:'click_dispatched',label,notice:'A click was dispatched. Read the page again or wait for the expected result.'};
 })()

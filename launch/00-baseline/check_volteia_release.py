@@ -1,4 +1,4 @@
-"""Check a Windows Octane receipt offline against the local release and runner."""
+"""Check a Windows Volteia receipt offline against the local release and runner."""
 
 import argparse
 import hashlib
@@ -10,9 +10,9 @@ from zipfile import BadZipFile, ZipFile
 
 HERE = Path(__file__).resolve().parent
 STAGE = HERE.parents[1] / "artifacts/production-app-release-stage-02.json"
-RUNNER = HERE / "run_octane_release.ps1"
+RUNNER = HERE / "run_volteia_release.ps1"
 MODES = ("DisposableClean", "Development")
-FILES = {"octane-browser.exe", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
+FILES = {"volteia-browser.exe", "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"}
 # src/agent.rs::tools for the staged release.
 TOOLS = [
     "browser_tabs",
@@ -58,7 +58,7 @@ def validate(receipt, stage, archive, runner, run_id, mode="DisposableClean"):
     )
     files = stage["file_hashes"]
     require(isinstance(files, dict) and files.keys() == FILES, "stage files")
-    require(files["octane-browser.exe"] == stage["binary_sha256"], "staged binary")
+    require(files["volteia-browser.exe"] == stage["binary_sha256"], "staged binary")
     require(sha256(archive) == stage["zip_sha256"], "local release ZIP")
     archive.seek(0)
     with ZipFile(archive) as package:

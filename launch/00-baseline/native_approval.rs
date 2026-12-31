@@ -4,11 +4,11 @@ use std::rc::Rc;
 use std::sync::{Arc, atomic::AtomicBool, mpsc};
 use std::time::{Duration, Instant};
 
-use octane::bridge::Request;
-use octane::policy::{self, Action, Decision};
 use servo::accesskit::{Action as NativeAction, ActionRequest, Role, TreeUpdate};
 use servo::{LoadStatus, WebView, WebViewBuilder, WebViewDelegate, WebViewId};
 use url::Url;
+use volteia::bridge::Request;
+use volteia::policy::{self, Action, Decision};
 
 struct PendingClick {
     request: Request,

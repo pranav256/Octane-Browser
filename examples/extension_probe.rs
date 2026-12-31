@@ -19,11 +19,11 @@ fn main() {
             .expect("Pass an unpacked extension path"),
     )
     .unwrap();
-    let root = std::env::temp_dir().join(format!("octane-extension-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("volteia-extension-{}", std::process::id()));
     let event_loop = EventLoopBuilder::<Result<String, String>>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
-        .with_title("Octane extension compatibility probe")
+        .with_title("Volteia extension compatibility probe")
         .build(&event_loop)
         .unwrap();
     let mut context = WebContext::new(Some(root));

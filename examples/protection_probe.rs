@@ -1,4 +1,4 @@
-use octane::protection;
+use volteia::protection;
 use std::{
     io::{Read, Write},
     net::TcpListener,
@@ -41,15 +41,15 @@ fn main() {
             let mut request = [0u8; 4096];
             let size = stream.read(&mut request).unwrap_or(0);
             let request = String::from_utf8_lossy(&request[..size]);
-            let (mime, body) = if request.starts_with("GET /blocked-octane.js ") {
+            let (mime, body) = if request.starts_with("GET /blocked-volteia.js ") {
                 hits.fetch_add(1, Ordering::SeqCst);
                 ("application/javascript", "window.blockedScriptRan=true;")
-            } else if request.starts_with("GET /allowed-octane.js ") {
+            } else if request.starts_with("GET /allowed-volteia.js ") {
                 ("application/javascript", "window.allowedScriptRan=true;")
             } else {
                 (
                     "text/html",
-                    r#"<!doctype html><title>Octane filter fixture</title><h1>Filter fixture</h1><script>window.blockedScriptRan=false;window.allowedScriptRan=false;</script><script src="/blocked-octane.js"></script><script src="/allowed-octane.js"></script>"#,
+                    r#"<!doctype html><title>Volteia filter fixture</title><h1>Filter fixture</h1><script>window.blockedScriptRan=false;window.allowedScriptRan=false;</script><script src="/blocked-volteia.js"></script><script src="/allowed-volteia.js"></script>"#,
                 )
             };
             let _ = write!(
@@ -59,12 +59,12 @@ fn main() {
             );
         }
     });
-    let root = std::env::temp_dir().join(format!("octane-protection-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("volteia-protection-{}", std::process::id()));
     let extension = protection::prepare(&root).unwrap();
     let event_loop = EventLoopBuilder::<Signal>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
-        .with_title("Octane isolated blocking verification")
+        .with_title("Volteia isolated blocking verification")
         .build(&event_loop)
         .unwrap();
     let mut context = WebContext::new(Some(root.join("webview")));
@@ -72,7 +72,7 @@ fn main() {
     #[cfg(windows)]
     let builder = builder.with_browser_extensions_enabled(true);
     let host = builder
-        .with_html("<!doctype html><title>Octane protection host</title>")
+        .with_html("<!doctype html><title>Volteia protection host</title>")
         .with_visible(false)
         .build_as_child(&window)
         .unwrap();
@@ -107,18 +107,18 @@ fn main() {
             Event::UserEvent(Signal::OptionsLoaded)=>{
                 options.as_ref().unwrap().evaluate_script(protection::READINESS_SCRIPT).unwrap();
             }
-            Event::UserEvent(Signal::Title(title)) if title=="OCTANE_PROTECTION_READY"=>{
+            Event::UserEvent(Signal::Title(title)) if title=="VOLTEIA_PROTECTION_READY"=>{
                 options.as_ref().unwrap().evaluate_script(include_str!("../tests/protection-init.js")).unwrap();
             }
-            Event::UserEvent(Signal::Title(title)) if title=="OCTANE_FILTERS_READY"=>{
+            Event::UserEvent(Signal::Title(title)) if title=="VOLTEIA_FILTERS_READY"=>{
                 println!("Filter engine loaded through upstream dashboard messaging");
                 let sender=proxy.clone();let builder=WebViewBuilder::new_with_web_context(&mut context);
                 #[cfg(windows)]
                 let builder=builder.with_browser_extensions_enabled(true);
                 page=Some(builder.with_url(format!("http://{address}/")).with_visible(false).with_on_page_load_handler(move|event,_|{if matches!(event,PageLoadEvent::Finished){let _=sender.send_event(Signal::FixtureLoaded);}}).build_as_child(&window).unwrap());
             }
-            Event::UserEvent(Signal::Title(title)) if title.starts_with("OCTANE_FILTERS_ERROR")=>panic!("{title}"),
-            Event::UserEvent(Signal::Title(title)) if title=="OCTANE_FILTERS_RETRY"||title=="OCTANE_PROTECTION_RETRY"=>{retry=Some(Instant::now()+Duration::from_millis(250));}
+            Event::UserEvent(Signal::Title(title)) if title.starts_with("VOLTEIA_FILTERS_ERROR")=>panic!("{title}"),
+            Event::UserEvent(Signal::Title(title)) if title=="VOLTEIA_FILTERS_RETRY"||title=="VOLTEIA_PROTECTION_RETRY"=>{retry=Some(Instant::now()+Duration::from_millis(250));}
             Event::UserEvent(Signal::FixtureLoaded)=>{
                 let view=page.as_ref().unwrap();
                 view.zoom(1.2).unwrap();
@@ -137,7 +137,7 @@ fn main() {
                         core.SetIsMuted(false).unwrap();core.IsMuted(&mut muted).unwrap();assert!(!muted.as_bool());
                     }
                 }
-                let sender=proxy.clone();view.evaluate_script_with_callback("JSON.stringify({blocked:window.blockedScriptRan,allowed:window.allowedScriptRan,found:window.find('Filter fixture',false,false,true,false,false,false),absent:window.find('no-such-octane-text',false,false,true,false,false,false)})",move|raw|{let _=sender.send_event(Signal::Verified(raw));}).unwrap();
+                let sender=proxy.clone();view.evaluate_script_with_callback("JSON.stringify({blocked:window.blockedScriptRan,allowed:window.allowedScriptRan,found:window.find('Filter fixture',false,false,true,false,false,false),absent:window.find('no-such-volteia-text',false,false,true,false,false,false)})",move|raw|{let _=sender.send_event(Signal::Verified(raw));}).unwrap();
             }
             Event::UserEvent(Signal::Verified(raw))=>{
                 let raw:String=serde_json::from_str(&raw).unwrap();let result:serde_json::Value=serde_json::from_str(&raw).unwrap();

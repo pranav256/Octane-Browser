@@ -6,7 +6,7 @@ fn main() {
 
 #[cfg(windows)]
 fn main() {
-    use octane::downloads::Manager;
+    use volteia::downloads::Manager;
     use std::{
         io::{Read, Write},
         net::TcpListener,
@@ -60,13 +60,13 @@ fn main() {
             });
         }
     });
-    let root = std::env::temp_dir().join(format!("octane-download-probe-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("volteia-download-probe-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
     println!("Isolated fixture profile: {}", root.display());
     let event_loop = EventLoopBuilder::<()>::with_user_event().build();
     let window = WindowBuilder::new()
         .with_visible(false)
-        .with_title("Octane isolated download probe")
+        .with_title("Volteia isolated download probe")
         .build(&event_loop)
         .unwrap();
     let proxy = event_loop.create_proxy();

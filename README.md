@@ -1,6 +1,8 @@
-# Octane Browser
+# Volteia Browser
 
-A Rust desktop browser with vertical tabs, spaces and an optional assistant. This rewrite lives on `rust-rewrite`. The original Python/PyQt browser remains on `python-legacy`; `main` is unchanged.
+<img src="resources/volteia-wordmark.svg" alt="Volteia. Now accepting humans." width="432" height="176">
+
+A Rust desktop browser for people and AI agents, built on Servo, with vertical tabs, spaces and an optional assistant. The active branch is `rust-rewrite`. The original Python/PyQt browser remains on `python-legacy` and in the unchanged `main` history.
 
 **Experimental Servo migration:** The active Rust application embeds pinned [Servo 0.9.0](https://servo.org/) directly. Native chrome/page composition, the authenticated bridge, approvals, pointer/IME input, tab state retention and split-pane focus run in an isolated hidden Windows fixture. WebView2 was rejected as the product architecture; the previous source and executable are preserved under `.runtime/`.
 
@@ -8,11 +10,11 @@ Servo 0.9.0 does not provide its built-in renderer sandbox on Windows. Qualifica
 
 ## Build and exercise Servo
 
-For engine development, keep the [Servo fork](https://github.com/pranav256/servo-agent-browser) in `servo/` at the Octane root. It has its own Git history (`git -C servo status`). A fresh Octane clone does not include this folder. The application builds against `servo/components/servo`. Use fork revision `b2782a567d0d71d36429b9eb04b9695db75087c4`, which the build checks in `build.rs`. Run `scripts\servo.cmd run -- --version` after a debug build to check the compiled checkout revision with the runtime on PATH. Local source edits can change behavior without changing that revision.
+For engine development, keep the [Servo fork](https://github.com/pranav256/servo-agent-browser) in `servo/` at the Volteia root. It has its own Git history (`git -C servo status`). A fresh Volteia clone does not include this folder. The application builds against `servo/components/servo`. Use fork revision `b2782a567d0d71d36429b9eb04b9695db75087c4`, which the build checks in `build.rs`. Run `scripts\servo.cmd run -- --version` after a debug build to check the compiled checkout revision with the runtime on PATH. Local source edits can change behavior without changing that revision.
 
-Use an x64 MSVC Rust toolchain, Visual Studio C++ Build Tools with CMake/Ninja, and LLVM containing `clang-cl.exe`, `lld-link.exe` and `libclang.dll`. The local wrapper uses the verified portable LLVM installation at `.runtime/llvm/bin`; set `OCTANE_LLVM` to an equivalent installation elsewhere. It sets compiler paths only for that command, defaults to two build jobs and writes to `target/servo`. Keep one heavy build running at a time and use `-j 1` when memory is tight.
+Use an x64 MSVC Rust toolchain, Visual Studio C++ Build Tools with CMake/Ninja, and LLVM containing `clang-cl.exe`, `lld-link.exe` and `libclang.dll`. The local wrapper uses the verified portable LLVM installation at `.runtime/llvm/bin`; set `VOLTEIA_LLVM` to an equivalent installation elsewhere. It sets compiler paths only for that command, defaults to two build jobs and writes to `target/servo`. Keep one heavy build running at a time and use `-j 1` when memory is tight.
 
-GStreamer media support is enabled in the application dependency. The wrapper uses the Windows SDK installed by Servo bootstrap at `servo/target/dependencies/gstreamer/1.0/msvc_x86_64`. Set `GSTREAMER_1_0_ROOT_MSVC_X86_64` to use another matching SDK. A portable package also needs its media DLLs beside the executable. `launch/01-make-servo-operational/stage_media_octane.py` stages the audited runtime archive and checks the binary against the required `--servo-revision`. Enabling this backend does not establish YouTube playback or general browsing readiness.
+GStreamer media support is enabled in the application dependency. The wrapper uses the Windows SDK installed by Servo bootstrap at `servo/target/dependencies/gstreamer/1.0/msvc_x86_64`. Set `GSTREAMER_1_0_ROOT_MSVC_X86_64` to use another matching SDK. A portable package also needs its media DLLs beside the executable. `launch/01-make-servo-operational/stage_media_volteia.py` stages the audited runtime archive and checks the binary against the required `--servo-revision`. Enabling this backend does not establish YouTube playback or general browsing readiness.
 
 ```bat
 scripts\servo.cmd build --release
@@ -22,13 +24,13 @@ scripts\servo.cmd clippy --all-targets -- -D warnings
 scripts\servo.cmd fmt --check
 ```
 
-The application is `target/servo/release/octane-browser.exe`. The development executable under `target/servo/debug` is for debugging. The harness-free `servo-native` target dispatches Servo content subprocesses before running the fixtures. It checks default protected startup with a restored web tab and a launch address, then uses the production Settings controls to resume the paused page. It also checks that unchanged chrome lists retain their controls and changed data refreshes them. The broader browsing fixture uses a separate temporary profile with protection disabled and tests the temporary protection gate through enable/disable/re-enable cycles. No fixture operates the user's browser window or profile. To run only startup recovery, use `scripts\servo.cmd test --test servo-native -- --startup-only`.
+The application is `target/servo/release/volteia-browser.exe`. The development executable under `target/servo/debug` is for debugging. The harness-free `servo-native` target dispatches Servo content subprocesses before running the fixtures. It checks default protected startup with a restored web tab and a launch address, then uses the production Settings controls to resume the paused page. It also checks that unchanged chrome lists retain their controls and changed data refreshes them. The broader browsing fixture uses a separate temporary profile with protection disabled and tests the temporary protection gate through enable/disable/re-enable cycles. No fixture operates the user's browser window or profile. To run only startup recovery, use `scripts\servo.cmd test --test servo-native -- --startup-only`.
 
 For isolated diagnostics, use `--ui-refresh-only`, `--memory-cycles-only`, or `--performance-only <label>` after the test separator. Performance reports measure native input handling and paint/present time, excluding physical input and display scanout; the memory sample includes the application and content descendants. The diagnostic budgets are provisional local targets. Use the same build, workload and host conditions for comparisons; these fixtures do not establish savings against another browser.
 
 The native receipts are `artifacts/servo-startup-verification.json` and `artifacts/servo-native-workflow-verification.json`; composed framebuffer captures use `artifacts/servo-native-{state}-{width}.png` at 1024/1440 logical pixels. Native input is injected through the production event handler; this does not qualify physical keyboard input or native dialogs. Approval controls are activated by fixture JavaScript.
 
-The Octane mark is authored in `resources/octane-logo.svg` and embedded in the interface. Run `python scripts/build-icon.py` after changing it to refresh the PNG and Windows icon. The icon includes 16–256 px sizes and is embedded in the executable by the existing LLVM toolchain; no additional icon or UI dependency is needed.
+The approved original Volteia mark is in `resources/volteia-logo.svg` and embedded in the interface. The full wordmark and tagline are in `resources/volteia-wordmark.svg`. Run `python scripts/build-icon.py` to regenerate the PNG, seven Windows icon sizes from 16 to 256 pixels, and repository social image. Icon generation uses an installed Chrome, Edge or Brave browser as development tooling. Pass its path with --browser when needed. The application runs on Servo.
 
 ## Current protection and memory behavior
 
@@ -141,20 +143,26 @@ The first blocker readings included a 639.28 MiB private-working-set spike. The 
 
 </details>
 
+## Profiles and compatibility
+
+Volteia uses `%LOCALAPPDATA%/Volteia` by default. When only the previous `OctaneBrowser` directory exists, startup validates its profile, requires its instance lock, and copies the data into a temporary folder. The new directory is published only after validation. The original stays available for rollback. Live control descriptors and instance locks are excluded. A profile already present at the new path takes precedence and leaves the old folder untouched. Invalid or open legacy profiles stop migration with an error.
+
+Set `VOLTEIA_PROFILE_DIR` to keep using an explicit directory. `OCTANE_PROFILE_DIR` remains a fallback. Existing `OCTANE_MODEL_ENDPOINT`, `OCTANE_MODEL` and `OCTANE_MODEL_API_KEY` settings also remain supported, with the corresponding `VOLTEIA_*` names taking precedence. The build wrapper accepts `OCTANE_LLVM` when `VOLTEIA_LLVM` is absent. Saved `octane://newtab` addresses are recognized as `volteia://newtab`. No credentials are copied into the source or migration receipts.
+
 ## Assistant
 
 Set these before starting the browser:
 
 ```powershell
-$env:OCTANE_MODEL_ENDPOINT = 'https://your-provider.example/v1/chat/completions'
-$env:OCTANE_MODEL = 'your-tool-capable-model'
-# Set OCTANE_MODEL_API_KEY through your local environment when required.
+$env:VOLTEIA_MODEL_ENDPOINT = 'https://your-provider.example/v1/chat/completions'
+$env:VOLTEIA_MODEL = 'your-tool-capable-model'
+# Set VOLTEIA_MODEL_API_KEY through your local environment when required.
 scripts\servo.cmd run
 ```
 
 The endpoint uses the OpenAI-compatible chat-completions shape, including function tools. HTTPS is required except for loopback development servers. Redirects are disabled. The browser asks before a task shares page context with the configured provider. Keys are read from the process environment and are not saved in the profile or shown in the interface.
 
-Tasks have a 12-round / 24-tool budget, bounded responses and a stop control. Read operations return visible page text, semantic roles/names, fresh tab- and frame-scoped element references, visible same-origin frame content, and bounded option/control state; text-field values and hidden text are excluded. Navigation, opening tabs, clicking, filling, selecting and closing tabs require approval inside Octane. Tab switching, root-page scrolling and bounded waits do not. Approval is bound to the active page and expires after 90 seconds. A denial or tool error ends the built-in task. Navigation and each new read invalidate references. Known credential, upload, payment and destructive controls are rejected; arbitrary site behavior cannot be inferred perfectly from control labels, so review every approval.
+Tasks have a 12-round / 24-tool budget, bounded responses and a stop control. Read operations return visible page text, semantic roles/names, fresh tab- and frame-scoped element references, visible same-origin frame content, and bounded option/control state; text-field values and hidden text are excluded. Navigation, opening tabs, clicking, filling, selecting and closing tabs require approval inside Volteia. Tab switching, root-page scrolling and bounded waits do not. Approval is bound to the active page and expires after 90 seconds. A denial or tool error ends the built-in task. Navigation and each new read invalidate references. Known credential, upload, payment and destructive controls are rejected; arbitrary site behavior cannot be inferred perfectly from control labels, so review every approval.
 
 ## MCP
 
@@ -163,15 +171,15 @@ Keep the browser open, then configure a local MCP client to launch:
 ```json
 {
   "mcpServers": {
-    "octane": {
-      "command": "D:/Projects/Octane-Browser/target/servo/debug/octane-browser.exe",
+    "volteia": {
+      "command": "D:/Projects/Volteia/target/servo/debug/volteia-browser.exe",
       "args": ["--mcp"]
     }
   }
 }
 ```
 
-Use the same `OCTANE_PROFILE_DIR` in both processes when using a custom profile. MCP uses newline-delimited JSON-RPC over stdio, supporting protocol version `2025-06-18`, initialization, ping and tools. Available tools are `browser_tabs`, `browser_read`, `browser_switch_tab`, `browser_navigate`, `browser_new_tab`, `browser_click`, `browser_fill`, `browser_select`, `browser_scroll`, `browser_wait` and `browser_close_tab`.
+Use the same `VOLTEIA_PROFILE_DIR` in both processes when using a custom profile. MCP uses newline-delimited JSON-RPC over stdio, supporting protocol version `2025-06-18`, initialization, ping and tools. Available tools are `browser_tabs`, `browser_read`, `browser_switch_tab`, `browser_navigate`, `browser_new_tab`, `browser_click`, `browser_fill`, `browser_select`, `browser_scroll`, `browser_wait` and `browser_close_tab`.
 
 The stdio process forwards to the running browser over a bounded loopback-only TCP bridge using a random per-launch capability stored in the local profile. It is not a remote-control service. Protect the profile directory as you would other browser data; other processes with access to it can act as MCP clients. Websites have no privileged browser IPC handler. All tool mutations use the same in-app approval path as the built-in assistant.
 

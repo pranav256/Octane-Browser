@@ -37,7 +37,7 @@ fn main() -> ExitCode {
                 assert_eq!(options.random_pipeline_closure_seed, Some(42));
                 assert!(!options.brokered_script_namespaces);
                 let installed = servo_config::prefs::get();
-                assert_eq!(installed.embedder_name, "Octane fixture");
+                assert_eq!(installed.embedder_name, "Volteia fixture");
                 assert_eq!(
                     installed.dom_testbinding_preference_value_string_test,
                     "x".repeat(TEXT_BYTES)
@@ -74,7 +74,7 @@ fn main() -> ExitCode {
     };
     let prefs = Preferences {
         accessibility_enabled: true,
-        embedder_name: "Octane fixture".into(),
+        embedder_name: "Volteia fixture".into(),
         dom_testbinding_preference_value_string_test: "x".repeat(TEXT_BYTES),
         ..Preferences::default()
     };

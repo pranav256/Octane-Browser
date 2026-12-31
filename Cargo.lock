@@ -4650,25 +4650,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "octane-browser"
-version = "0.1.0"
-dependencies = [
- "dpi",
- "euclid",
- "http",
- "rand 0.9.5",
- "raw-window-handle",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "servo",
- "tao",
- "url",
- "zip",
-]
-
-[[package]]
 name = "ohos-deviceinfo"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8885,6 +8866,25 @@ name = "void"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a02e4885ed3bc0f2de90ea6dd45ebcbb66dacffe03547fadbb0eeae2770887d"
+
+[[package]]
+name = "volteia-browser"
+version = "0.1.0"
+dependencies = [
+ "dpi",
+ "euclid",
+ "http",
+ "rand 0.9.5",
+ "raw-window-handle",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "servo",
+ "tao",
+ "url",
+ "zip",
+]
 
 [[package]]
 name = "walkdir"

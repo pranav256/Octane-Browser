@@ -26,7 +26,7 @@ const ACTIVATE: u8 = 4;
 const REJECTED: u8 = 5;
 const DONE: u8 = 6;
 const EXIT: u8 = 7;
-const PAGE_TITLE: &str = "Octane live page";
+const PAGE_TITLE: &str = "Volteia live page";
 const DESTINATION: &str = "data:text/html,Confirmed";
 const WAIT: Duration = Duration::from_secs(4);
 const WORKER_PAGE: &str = r#"<title>Waiting for worker</title>
@@ -46,7 +46,7 @@ function run(value) {
         if (value === 10) run(e.data);
         else {
             URL.revokeObjectURL(url);
-            document.title = 'Octane live page';
+            document.title = 'Volteia live page';
             document.getElementById('next').setAttribute('aria-label', 'Continue');
         }
     };
@@ -184,7 +184,7 @@ fn child(args: &[std::ffi::OsString]) -> u8 {
     let page = if session > 2 {
         WORKER_PAGE
     } else {
-        "<title>Octane live page</title><a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>"
+        "<title>Volteia live page</title><a aria-label='Continue' href='data:text/html,Confirmed'>Next</a>"
     };
     native_accessibility::verify_link_with(page, false, |servo, view, action| {
         let start = view.url();

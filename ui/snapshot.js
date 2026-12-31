@@ -24,15 +24,15 @@
     const key = framePathKey(path);
     if (seen.has(key) || !doc || path.length > 4) return;
     seen.add(key);
-    for (const old of doc.querySelectorAll('[data-octane-ref],[data-octane-frame-ref]')) {
-      old.removeAttribute('data-octane-ref');
-      old.removeAttribute('data-octane-frame-ref');
+    for (const old of doc.querySelectorAll('[data-volteia-ref],[data-volteia-frame-ref]')) {
+      old.removeAttribute('data-volteia-ref');
+      old.removeAttribute('data-volteia-frame-ref');
     }
     if (path.length) frames.push({frame: path[path.length - 1], path, url: frameUrl || doc.location?.href || '', accessible: true});
     for (const el of doc.querySelectorAll('a[href],button,input,textarea,select,[role="button"],[role="link"]')) {
       if (!visible(el) || sensitive(el) || el.disabled || elements.length >= 100) continue;
       const reference = `o-${nonce}-${elements.length}`;
-      el.setAttribute('data-octane-ref', reference);
+      el.setAttribute('data-volteia-ref', reference);
       const item = {reference, frame: path.length ? path[path.length - 1] : 'top', framePath: path, role: role(el), label: name(doc, el), enabled: !el.disabled, destination: el.tagName === 'A' ? el.href : null};
       if (el instanceof HTMLInputElement) {
         if (el.type === 'checkbox' || el.type === 'radio') item.checked = el.checked;
@@ -47,7 +47,7 @@
     for (const frame of doc.querySelectorAll('iframe,frame')) {
       if (!visible(frame)) continue;
       const frameRef = `f-${nonce}-${frames.length}`;
-      frame.setAttribute('data-octane-frame-ref', frameRef);
+      frame.setAttribute('data-volteia-frame-ref', frameRef);
       const nextPath = [...path, frameRef];
       try {
         visit(frame.contentDocument, nextPath, frame.src || frame.contentDocument?.location?.href || '');
@@ -68,7 +68,7 @@
       if (value) { parts.push(value); length += value.length; }
     }
     for (const frame of doc.querySelectorAll('iframe,frame')) {
-      try { if (frame.contentDocument) appendText(frame.contentDocument, [...path, frame.getAttribute('data-octane-frame-ref')]); } catch {}
+      try { if (frame.contentDocument) appendText(frame.contentDocument, [...path, frame.getAttribute('data-volteia-frame-ref')]); } catch {}
     }
   };
   appendText(document, []);

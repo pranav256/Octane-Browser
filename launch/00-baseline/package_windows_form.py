@@ -10,7 +10,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 HERE = Path(__file__).resolve().parent
 ARTIFACTS = HERE.parents[1] / "artifacts"
-NATIVE = "octane-entry-native.exe"
+NATIVE = "volteia-entry-native.exe"
 PROBE = "windows-form-probe.exe"
 VERIFY = "verify-windows-form.ps1"
 

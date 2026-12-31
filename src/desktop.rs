@@ -1,14 +1,4 @@
 use crate::renderer::{Engine, Rect, Surface as WebView};
-use octane::{
-    agent,
-    bridge::{self, Request},
-    engine::{self, HOME},
-    memory::{self, Activity},
-    model,
-    policy::{self, Action, Decision},
-    profile::{self, Page, Profile, Tab},
-    protection,
-};
 use serde_json::{Value, json};
 use servo::RenderingContext;
 use std::{
@@ -26,6 +16,16 @@ use tao::{
     event::{Event, WindowEvent},
     event_loop::{ControlFlow, EventLoop, EventLoopBuilder, EventLoopProxy},
     window::{Window, WindowBuilder},
+};
+use volteia::{
+    agent,
+    bridge::{self, Request},
+    engine::{self, HOME},
+    memory::{self, Activity},
+    model,
+    policy::{self, Action, Decision},
+    profile::{self, Page, Profile, Tab},
+    protection,
 };
 
 pub enum Message {
@@ -147,7 +147,7 @@ fn create_app(
     use tao::platform::windows::IconExtWindows;
     let icon = tao::window::Icon::from_resource(1, None).map_err(|e| e.to_string())?;
     let window = WindowBuilder::new()
-        .with_title("Octane Developer Preview")
+        .with_title("Volteia Developer Preview")
         .with_window_icon(Some(icon))
         .with_visible(visible)
         .with_inner_size(tao::dpi::LogicalSize::new(1440.0, 920.0))
@@ -201,7 +201,7 @@ fn create_app(
 
 pub fn run(initial: Option<String>) -> Result<(), String> {
     let event_loop = EventLoopBuilder::<Message>::with_user_event().build();
-    let mut app = create_app(&event_loop, profile::directory(), true)?;
+    let mut app = create_app(&event_loop, profile::directory()?, true)?;
     app.initialize(initial)?;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = if app.chrome.page.animating()
@@ -723,14 +723,14 @@ impl App {
             "pending":self.pending.as_ref().map(|p|json!({"id":p.id,"source":p.request.source,"label":p.label,"origin":engine::origin(&p.target.url),"detail":p.detail}))});
         if let Err(error) = self
             .chrome
-            .evaluate_script(&format!("window.octane?.render({state})"))
+            .evaluate_script(&format!("window.volteia?.render({state})"))
         {
             eprintln!("Cannot update browser interface: {error}");
         }
         let title = self
             .active()
-            .map_or("Octane Developer Preview".into(), |tab| {
-                format!("{} | Octane Developer Preview", tab.title)
+            .map_or("Volteia Developer Preview".into(), |tab| {
+                format!("{} | Volteia Developer Preview", tab.title)
             });
         self.window.set_title(&title);
     }
@@ -1041,7 +1041,7 @@ impl App {
             "new_tab" => {
                 self.new_tab(HOME.into())?;
                 self.chrome
-                    .evaluate_script("window.octane?.focusAddress()")
+                    .evaluate_script("window.volteia?.focusAddress()")
                     .map_err(|e| e.to_string())
             }
             "cancel_download" | "reveal_download" | "clear_downloads" => {
@@ -1300,13 +1300,14 @@ impl App {
             "l" | "k" | "j" => {
                 self.chrome.focus().map_err(|e| e.to_string())?;
                 if key == "l" {
-                    self.chrome.evaluate_script("window.octane?.focusAddress()")
+                    self.chrome
+                        .evaluate_script("window.volteia?.focusAddress()")
                 } else {
                     self.overlay = true;
                     self.chrome.evaluate_script(if key == "j" {
-                        "window.octane?.downloads()"
+                        "window.volteia?.downloads()"
                     } else {
-                        "window.octane?.palette()"
+                        "window.volteia?.palette()"
                     })
                 }
                 .map_err(|e| e.to_string())
@@ -1317,7 +1318,7 @@ impl App {
                 self.find_open = true;
                 self.chrome.focus().map_err(|e| e.to_string())?;
                 self.chrome
-                    .evaluate_script("window.octane?.find()")
+                    .evaluate_script("window.volteia?.find()")
                     .map_err(|e| e.to_string())
             }
             "+" => self.set_zoom(0.1),

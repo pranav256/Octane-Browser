@@ -11,29 +11,29 @@ fn main() {
     }
     if args == ["--version"] {
         println!(
-            "Octane {} (Servo checkout {})",
+            "Volteia {} (Servo checkout {})",
             env!("CARGO_PKG_VERSION"),
-            env!("OCTANE_SERVO_REVISION")
+            env!("VOLTEIA_SERVO_REVISION")
         );
     } else if args == ["--mcp"] {
-        if let Err(error) = octane::mcp::run() {
-            eprintln!("Octane MCP: {error}");
+        if let Err(error) = volteia::mcp::run() {
+            eprintln!("Volteia MCP: {error}");
             std::process::exit(1);
         }
     } else if args == ["--help"] || args == ["-h"] {
         println!(
-            "Octane Browser\n\n  octane-browser [ADDRESS]  Open the Rust desktop browser\n  octane-browser --mcp      Control the running profile over MCP stdio\n\nOCTANE_PROFILE_DIR selects an isolated browser profile."
+            "Volteia Browser\n\n  volteia-browser [ADDRESS]  Open the Rust desktop browser\n  volteia-browser --mcp      Control the running profile over MCP stdio\n\nVOLTEIA_PROFILE_DIR selects an isolated browser profile."
         );
     } else if args.len() <= 1 && !args.first().is_some_and(|arg| arg.starts_with('-')) {
         if rustls::crypto::aws_lc_rs::default_provider()
             .install_default()
             .is_err()
         {
-            eprintln!("Octane: Cannot initialize TLS provider.");
+            eprintln!("Volteia: Cannot initialize TLS provider.");
             std::process::exit(1);
         }
         if let Err(error) = desktop::run(args.first().cloned()) {
-            eprintln!("Octane: {error}");
+            eprintln!("Volteia: {error}");
             std::process::exit(1);
         }
     } else {

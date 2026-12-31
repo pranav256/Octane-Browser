@@ -24,7 +24,7 @@ mod control;
 
 const LIMIT: usize = 512 * 1024;
 const ICON: &[u8] = include_bytes!("../../servo/components/default-resources/resources/rippy.png");
-const MESSAGE: &str = "Octane startup fixture";
+const MESSAGE: &str = "Volteia startup fixture";
 const TEXT_SIZE: usize = 256 * 1024;
 
 #[derive(Debug)]

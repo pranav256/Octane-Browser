@@ -90,14 +90,92 @@ impl Default for Profile {
     }
 }
 
-pub fn directory() -> PathBuf {
-    if let Some(path) = std::env::var_os("OCTANE_PROFILE_DIR") {
-        return PathBuf::from(path);
+pub fn directory() -> Result<PathBuf, String> {
+    directory_from_environment(|name| std::env::var_os(name))
+}
+
+fn directory_from_environment(
+    get: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(path) = get("VOLTEIA_PROFILE_DIR").or_else(|| get("OCTANE_PROFILE_DIR")) {
+        return Ok(PathBuf::from(path));
     }
-    let root = std::env::var_os("LOCALAPPDATA")
-        .or_else(|| std::env::var_os("HOME"))
+    let root = get("LOCALAPPDATA")
+        .or_else(|| get("HOME"))
         .unwrap_or_else(|| ".".into());
-    PathBuf::from(root).join("OctaneBrowser")
+    default_directory(Path::new(&root))
+}
+
+fn default_directory(root: &Path) -> Result<PathBuf, String> {
+    let directory = root.join("Volteia");
+    let legacy = root.join("OctaneBrowser");
+    if directory.try_exists().map_err(|e| e.to_string())?
+        || !legacy.try_exists().map_err(|e| e.to_string())?
+    {
+        return Ok(directory);
+    }
+    if fs::symlink_metadata(&legacy)
+        .map_err(|e| e.to_string())?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(
+            "The legacy profile is linked. Set VOLTEIA_PROFILE_DIR to use it explicitly.".into(),
+        );
+    }
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(legacy.join("instance.lock"))
+        .map_err(|e| e.to_string())?;
+    lock.try_lock()
+        .map_err(|_| "Close the legacy browser before migrating its profile.")?;
+    Profile::load(&legacy, &legacy)?;
+    let temporary = root.join(format!(".Volteia-migration-{:016x}", rand::random::<u64>()));
+    fs::create_dir(&temporary).map_err(|e| e.to_string())?;
+    // Windows cannot rename the source while its instance lock is held.
+    let result = (|| -> Result<(), String> {
+        for entry in fs::read_dir(&legacy).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            if ["instance.lock", "control.json", "control.json.tmp"]
+                .iter()
+                .any(|name| entry.file_name() == *name)
+            {
+                continue;
+            }
+            copy_profile_data(&entry.path(), &temporary.join(entry.file_name()))
+                .map_err(|e| e.to_string())?;
+        }
+        Profile::load(&temporary, &temporary)?;
+        fs::rename(&temporary, &directory).map_err(|e| e.to_string())
+    })();
+    if result.is_err() {
+        fs::remove_dir_all(&temporary).map_err(|e| format!("Migration failed and cleanup needs attention at {} ({e}). The original profile is unchanged.", temporary.display()))?;
+    }
+    result.map_err(|e| {
+        format!("Profile migration failed because {e}. The original profile is unchanged.")
+    })?;
+    Ok(directory)
+}
+
+fn copy_profile_data(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let kind = fs::symlink_metadata(source)?.file_type();
+    if kind.is_dir() && !kind.is_symlink() {
+        fs::create_dir(destination)?;
+        for entry in fs::read_dir(source)? {
+            let entry = entry?;
+            copy_profile_data(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+    } else if kind.is_file() && !kind.is_symlink() {
+        fs::copy(source, destination)?;
+    } else {
+        return Err(std::io::Error::other(
+            "Linked or special profile files require an explicit VOLTEIA_PROFILE_DIR.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn timestamp() -> String {
@@ -126,6 +204,11 @@ impl Profile {
             .map_err(|e| format!("Cannot parse profile (original data untouched): {e}"))?;
         if profile.version != 1 {
             return Err("This profile version is not supported; data was not changed.".into());
+        }
+        for tab in &mut profile.tabs {
+            if tab.url == "octane://newtab" {
+                tab.url = HOME.into();
+            }
         }
         profile.spaces.truncate(6);
         if profile.spaces.is_empty() {
@@ -263,8 +346,102 @@ fn import_legacy(path: &Path, limit: usize) -> Vec<Page> {
 mod tests {
     use super::*;
     #[test]
+    fn configured_profile_paths_keep_legacy_support_and_new_name_precedence() {
+        let legacy = directory_from_environment(|name| {
+            (name == "OCTANE_PROFILE_DIR").then(|| "old-custom".into())
+        })
+        .unwrap();
+        assert_eq!(legacy, PathBuf::from("old-custom"));
+        let selected = directory_from_environment(|name| match name {
+            "VOLTEIA_PROFILE_DIR" => Some("new-custom".into()),
+            "OCTANE_PROFILE_DIR" => Some("old-custom".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(selected, PathBuf::from("new-custom"));
+    }
+
+    #[test]
+    fn default_profile_copy_preserves_bytes_and_existing_destination() {
+        let root =
+            std::env::temp_dir().join(format!("volteia-migration-{}", rand::random::<u64>()));
+        let legacy = root.join("OctaneBrowser");
+        let mut profile = Profile::default();
+        profile.tabs[0].url = "octane://newtab".into();
+        profile.settings.assistant = false;
+        profile.save(&legacy).unwrap();
+        fs::create_dir(legacy.join("storage")).unwrap();
+        fs::write(legacy.join("storage/draft"), b"unsent draft").unwrap();
+        fs::write(legacy.join("control.json"), b"old-session-capability").unwrap();
+        let original = fs::read(legacy.join("profile.json")).unwrap();
+        let migrated = default_directory(&root).unwrap();
+        assert_eq!(migrated, root.join("Volteia"));
+        assert!(legacy.exists());
+        assert_eq!(fs::read(migrated.join("profile.json")).unwrap(), original);
+        assert_eq!(
+            fs::read(migrated.join("storage/draft")).unwrap(),
+            b"unsent draft"
+        );
+        let restored = Profile::load(&migrated, &migrated).unwrap();
+        assert_eq!(fs::read(legacy.join("profile.json")).unwrap(), original);
+        assert!(!migrated.join("control.json").exists());
+        assert_eq!(restored.tabs[0].url, HOME);
+        assert!(!restored.settings.assistant);
+        fs::write(legacy.join("owner.txt"), b"keep").unwrap();
+        assert_eq!(default_directory(&root).unwrap(), migrated);
+        assert_eq!(fs::read(legacy.join("owner.txt")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn corrupt_or_open_legacy_profile_stays_in_place() {
+        let root =
+            std::env::temp_dir().join(format!("volteia-migration-{}", rand::random::<u64>()));
+        let legacy = root.join("OctaneBrowser");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("profile.json"), b"broken").unwrap();
+        assert!(default_directory(&root).is_err());
+        assert_eq!(fs::read(legacy.join("profile.json")).unwrap(), b"broken");
+        assert!(!root.join("Volteia").exists());
+        Profile::default().save(&legacy).unwrap();
+        let lock = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(legacy.join("instance.lock"))
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(default_directory(&root).is_err());
+        assert!(legacy.join("profile.json").exists());
+        assert!(!root.join("Volteia").exists());
+        drop(lock);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_profile_copy_removes_partial_destination() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root =
+            std::env::temp_dir().join(format!("volteia-migration-{}", rand::random::<u64>()));
+        let legacy = root.join("OctaneBrowser");
+        Profile::default().save(&legacy).unwrap();
+        fs::write(legacy.join("draft"), b"unsent draft").unwrap();
+        let blocked = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(legacy.join("draft"))
+            .unwrap();
+        assert!(default_directory(&root).is_err());
+        assert!(!root.join("Volteia").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        drop(blocked);
+        assert_eq!(fs::read(legacy.join("draft")).unwrap(), b"unsent draft");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn persistence_roundtrips_and_refuses_corruption() {
-        let dir = std::env::temp_dir().join(format!("octane-profile-{}", rand::random::<u64>()));
+        let dir = std::env::temp_dir().join(format!("volteia-profile-{}", rand::random::<u64>()));
         let mut p = Profile::default();
         p.visit("https://example.org/".into(), "Example".into());
         p.settings.search = "brave".into();

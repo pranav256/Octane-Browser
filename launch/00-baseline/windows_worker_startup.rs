@@ -32,7 +32,7 @@ use windows_namespace_pipe::{
 };
 
 const ISOLATION: &str = "isolation-notify";
-const MODE: &str = "OCTANE_WORKER_PROBE";
+const MODE: &str = "VOLTEIA_WORKER_PROBE";
 const REJECTION: &str = "script namespace broker not configured: NotConnected";
 const BOOTSTRAP_FAILURE: &str = "Content process startup failed: Disconnected";
 const PAYLOAD_INSPECTED: &str = "startup payload inspected by fixture";
@@ -644,7 +644,7 @@ fn run_page() {
     let document = mode.starts_with("payload-graph-document-");
     let http_url = mode
         .starts_with("payload-graph-document-http-")
-        .then(|| std::env::var("OCTANE_FETCH_URL").unwrap());
+        .then(|| std::env::var("VOLTEIA_FETCH_URL").unwrap());
     let mut url = Url::parse(if let Some(url) = &http_url {
         url
     } else if document {

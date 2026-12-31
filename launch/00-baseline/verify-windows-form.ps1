@@ -2,7 +2,7 @@
 $ErrorActionPreference = 'Stop'
 $manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'manifest.json') -Raw | ConvertFrom-Json
 $tempRoot = (Resolve-Path -LiteralPath ([IO.Path]::GetTempPath())).ProviderPath
-$work = Join-Path $tempRoot ('octane-form-' + [guid]::NewGuid())
+$work = Join-Path $tempRoot ('volteia-form-' + [guid]::NewGuid())
 $result = [ordered]@{
     started = [DateTimeOffset]::UtcNow.ToString('o')
     windows = [Environment]::OSVersion.Version.ToString()
@@ -58,10 +58,10 @@ try {
     $owner = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
     icacls.exe $marker /grant:r "*$($owner):(F)" /inheritance:r | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Cannot restrict the marker to the current user' }
-    $form = 'Query focused; GET /submit?other=&q=octane; disabled click: no navigation for 500ms; native button click GET /button?confirm=yes; Button confirmed'
+    $form = 'Query focused; GET /submit?other=&q=volteia; disabled click: no navigation for 500ms; native button click GET /button?confirm=yes; Button confirmed'
     $stale = 'Stale target rejected; fresh Continue activated; Confirmed'
-    Invoke-FormProbe 'octane-entry-native.exe' '--text-entry' @($form)
-    Invoke-FormProbe 'octane-entry-native.exe' '' @($stale)
+    Invoke-FormProbe 'volteia-entry-native.exe' '--text-entry' @($form)
+    Invoke-FormProbe 'volteia-entry-native.exe' '' @($stale)
     Invoke-FormProbe 'windows-form-probe.exe' ('"' + $marker + '"') @(
         'sandboxed=false ipc=single_process_servo_stale_rejected_fresh_confirmed_and_dropped',
         'sandboxed=true ipc=single_process_servo_stale_rejected_fresh_confirmed_and_dropped',

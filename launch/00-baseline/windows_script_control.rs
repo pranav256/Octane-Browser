@@ -15,7 +15,7 @@ use crate::windows_frame::MAX;
 const UPDATE: u8 = 8;
 const SCRIPT_EXIT: u8 = 9;
 const KEY: &str = "embedder_name";
-const UPDATED: &str = "Octane running";
+const UPDATED: &str = "Volteia running";
 
 fn preference(op: u8, (id, namespace): Identity, key: &str, value: &str) -> [u8; FRAME] {
     let mut bytes = [0; MAX];

@@ -9,5 +9,8 @@ bookmarks.json
 /.serena/
 /.eidova/
 /artifacts/
-# The Servo fork is a separate checkout inside the Octane workspace.
+# The Servo fork is a separate checkout inside the Volteia workspace.
 /servo/
+
+# Local conversation export.
+/octane.json

@@ -23,9 +23,9 @@ def stage(exe, runtime, destination, revision, readobj):
     if sha256(runtime) != RUNTIME_SHA256:
         raise ValueError("Expected the audited Servo 4d4169d84 Windows archive")
     with tempfile.TemporaryDirectory(dir=destination.parent) as temporary:
-        folder = Path(temporary) / "Octane"
+        folder = Path(temporary) / "Volteia"
         folder.mkdir()
-        binary = folder / "octane-browser.exe"
+        binary = folder / "volteia-browser.exe"
         shutil.copyfile(exe, binary)
         with ZipFile(runtime) as archive:
             for item in archive.infolist():
@@ -56,12 +56,12 @@ def stage(exe, runtime, destination, revision, readobj):
             f"Servo checkout {revision})"
             not in result.stdout
         ):
-            raise ValueError("Octane and the pinned Servo runtime do not match")
+            raise ValueError("Volteia and the pinned Servo runtime do not match")
         imports = subprocess.check_output(
             [readobj, "--coff-imports", binary], text=True
         )
         if "gstreamer-1.0-0.dll" not in imports.lower():
-            raise ValueError("This Octane build does not import GStreamer")
+            raise ValueError("This Volteia build does not import GStreamer")
         folder.rename(destination)
 
 

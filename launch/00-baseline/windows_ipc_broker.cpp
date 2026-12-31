@@ -65,7 +65,7 @@ struct TransactionLock
 static bool fetch_fault(const char *name)
 {
     char value[16]{};
-    const DWORD length = GetEnvironmentVariableA("OCTANE_FETCH_FAULT", value, sizeof(value));
+    const DWORD length = GetEnvironmentVariableA("VOLTEIA_FETCH_FAULT", value, sizeof(value));
     return length && length < sizeof(value) && std::strcmp(value, name) == 0;
 }
 
@@ -723,7 +723,7 @@ extern "C" uintptr_t export_ipc_handle(uintptr_t source, DWORD options)
     }
     exported = offer;
     char fault[16]{};
-    const DWORD fault_length = GetEnvironmentVariableA("OCTANE_FETCH_FAULT", fault, sizeof(fault));
+    const DWORD fault_length = GetEnvironmentVariableA("VOLTEIA_FETCH_FAULT", fault, sizeof(fault));
     if (options == 3 && runtime_alias && fault_length && fault_length < sizeof(fault) &&
         (std::strcmp(fault, "partial") == 0 || std::strcmp(fault, "partial-timeout") == 0))
         partial_write = true;
@@ -760,7 +760,7 @@ extern "C" bool start_ipc_partial_write(uintptr_t pipe)
 extern "C" bool check_callback_export_refusals()
 {
     wchar_t name[128]{};
-    swprintf_s(name, L"\\\\.\\pipe\\LOCAL\\octane-callback-refusal-%lu", GetCurrentProcessId());
+    swprintf_s(name, L"\\\\.\\pipe\\LOCAL\\volteia-callback-refusal-%lu", GetCurrentProcessId());
     HANDLE server = CreateNamedPipeW(name, PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
                                      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
     if (server == INVALID_HANDLE_VALUE)

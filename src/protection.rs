@@ -38,7 +38,7 @@ mod tests {
     #[test]
     fn installs_unmodified_bundled_extension_and_reuses_it() {
         let root =
-            std::env::temp_dir().join(format!("octane-blocker-test-{}", rand::random::<u64>()));
+            std::env::temp_dir().join(format!("volteia-blocker-test-{}", rand::random::<u64>()));
         let path = prepare(&root).unwrap();
         let before = fs::read(path.join("manifest.json")).unwrap();
         assert_eq!(prepare(&root).unwrap(), path);

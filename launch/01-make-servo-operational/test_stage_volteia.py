@@ -1,4 +1,4 @@
-"""Exercise Octane staging with synthetic Windows binaries."""
+"""Exercise Volteia staging with synthetic Windows binaries."""
 
 import subprocess
 import sys
@@ -7,19 +7,19 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-import stage_octane
+import stage_volteia
 
 
-class StageOctaneTests(unittest.TestCase):
+class StageVolteiaTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         self.exe = root / "input.exe"
-        self.exe.write_bytes(b"octane")
+        self.exe.write_bytes(b"volteia")
         self.crt = root / "crt"
         self.crt.mkdir()
-        self.expected = {"octane-browser.exe": b"octane"}
+        self.expected = {"volteia-browser.exe": b"volteia"}
         for name in ("msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
             self.expected[name] = name.encode()
             (self.crt / name).write_bytes(self.expected[name])
@@ -29,7 +29,7 @@ class StageOctaneTests(unittest.TestCase):
         self.run = self.enterContext(patch.object(subprocess, "run"))
 
     def stage(self):
-        stage_octane.stage(self.exe, self.crt, self.destination, "custom-readobj")
+        stage_volteia.stage(self.exe, self.crt, self.destination, "custom-readobj")
 
     def test_stages_only_the_verified_executable_and_runtime(self):
         def verify(command, *, check):
@@ -39,8 +39,8 @@ class StageOctaneTests(unittest.TestCase):
             self.assertEqual((flag, reader), ("--readobj", "custom-readobj"))
             self.assertTrue(check)
             self.assertFalse(self.destination.exists())
-            self.assertEqual(binary.name, "octane-browser.exe")
-            self.assertEqual(binary.read_bytes(), b"octane")
+            self.assertEqual(binary.name, "volteia-browser.exe")
+            self.assertEqual(binary.read_bytes(), b"volteia")
 
         self.run.side_effect = verify
         self.stage()
@@ -63,7 +63,7 @@ class StageOctaneTests(unittest.TestCase):
 
     def test_preserves_existing_destination(self):
         self.destination.mkdir()
-        original = self.destination / "octane-browser.exe"
+        original = self.destination / "volteia-browser.exe"
         original.write_bytes(b"previous build")
         with self.assertRaises(FileExistsError):
             self.stage()

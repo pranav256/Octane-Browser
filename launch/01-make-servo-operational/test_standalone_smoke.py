@@ -34,9 +34,9 @@ class StandaloneSmokeTests(unittest.TestCase):
             self.assertTrue(self.profile.is_dir())
             self.assertTrue(command[7].startswith("data:text/html,"))
             self.assertIn(
-                "onload=\"console.log('OCTANE_SERVO_LOADED')\"", unquote(command[7])
+                "onload=\"console.log('VOLTEIA_SERVO_LOADED')\"", unquote(command[7])
             )
-            return subprocess.CompletedProcess(command, 0, "OCTANE_SERVO_LOADED\n", "")
+            return subprocess.CompletedProcess(command, 0, "VOLTEIA_SERVO_LOADED\n", "")
 
         self.runner.side_effect = fixture
         smoke.smoke(self.exe)

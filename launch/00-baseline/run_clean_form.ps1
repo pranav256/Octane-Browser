@@ -16,7 +16,7 @@ function Get-LocalPath([string]$Path) {
 $archive = Get-LocalPath $ArchivePath
 $output = Get-LocalPath $ReceiptDirectory
 $temp = Get-LocalPath ([IO.Path]::GetTempPath())
-$work = Join-Path $temp ('octane-clean-' + [guid]::NewGuid())
+$work = Join-Path $temp ('volteia-clean-' + [guid]::NewGuid())
 $ps = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 

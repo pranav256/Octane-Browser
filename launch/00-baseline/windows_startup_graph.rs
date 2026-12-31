@@ -2,7 +2,7 @@
 type Content = servo_constellation::UnprivilegedContent;
 use super::windows_worker_resources;
 type Delivery = (Content, ipc_channel::ipc::IpcSender<()>);
-const FETCH_BODY: &[u8] = b"octane callback resource control";
+const FETCH_BODY: &[u8] = b"volteia callback resource control";
 
 unsafe extern "C" {
     fn check_child(parent: u32, path: *const u16, input: usize, output: usize) -> i32;
@@ -93,7 +93,7 @@ pub fn run(args: &[String]) -> bool {
         } else {
             1
         };
-        let fetch_fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+        let fetch_fault = std::env::var("VOLTEIA_FETCH_FAULT").unwrap_or_default();
         assert!(matches!(
             fetch_fault.as_str(),
             "" | "launch"
@@ -145,9 +145,9 @@ pub fn run(args: &[String]) -> bool {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command.arg("--page").env(super::MODE, mode);
         if let Some((url, _)) = &fixture {
-            command.env("OCTANE_FETCH_URL", url);
+            command.env("VOLTEIA_FETCH_URL", url);
         } else if fetch {
-            command.env("OCTANE_FETCH_URL", "http://127.0.0.1:9/callback-control");
+            command.env("VOLTEIA_FETCH_URL", "http://127.0.0.1:9/callback-control");
         }
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -702,7 +702,7 @@ fn check_fetch_callback(
     complete.send(()).unwrap();
     // SAFETY: runtime admission waits for both graph delivery and the actual relay receive.
     let ready = unsafe { advance_ipc_export(sandboxed) };
-    if std::env::var("OCTANE_FETCH_FAULT").as_deref() == Ok("late") {
+    if std::env::var("VOLTEIA_FETCH_FAULT").as_deref() == Ok("late") {
         assert!(!ready);
         return;
     }
@@ -732,7 +732,7 @@ fn check_fetch_callback(
                 net_traits::FetchChannels::ResponseMsg(callback),
             ),
         );
-        let fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+        let fault = std::env::var("VOLTEIA_FETCH_FAULT").unwrap_or_default();
         if matches!(fault.as_str(), "disconnect" | "timeout") {
             assert!(sent.is_err());
             return;
@@ -762,7 +762,7 @@ fn check_fetch_callback(
                     assert_eq!(metadata.metadata().status.raw_code(), 200);
                     assert_eq!(
                         metadata.metadata().final_url.as_str(),
-                        std::env::var("OCTANE_FETCH_URL").unwrap()
+                        std::env::var("VOLTEIA_FETCH_URL").unwrap()
                     );
                     assert!(!metadata.metadata().redirected);
                     response = true;
@@ -809,7 +809,7 @@ fn check_fetch_callback(
 
 fn fixed_fetch_request(id: net_traits::request::RequestId) -> net_traits::request::RequestBuilder {
     use net_traits::request::{CacheMode, CredentialsMode, RedirectMode, Referrer, RequestBuilder};
-    let url = servo::ServoUrl::parse(&std::env::var("OCTANE_FETCH_URL").unwrap()).unwrap();
+    let url = servo::ServoUrl::parse(&std::env::var("VOLTEIA_FETCH_URL").unwrap()).unwrap();
     let url = net_traits::blob_url_store::UrlWithBlobClaim::new(url, None);
     let mut request =
         RequestBuilder::new(None, url.clone(), Referrer::NoReferrer).origin(url.origin());
@@ -1082,7 +1082,7 @@ type NamespacePipes = (std::io::PipeReader, std::io::PipeWriter);
 
 fn launch_graph(name: &str, mode: &str, sandboxed: bool, pipes: Option<NamespacePipes>) -> i32 {
     use std::os::windows::io::AsRawHandle;
-    let marker = wide(&std::env::var("OCTANE_GRAPH_MARKER").unwrap());
+    let marker = wide(&std::env::var("VOLTEIA_GRAPH_MARKER").unwrap());
     let name = wide(name);
     let mode = wide(mode);
     // SAFETY: buffers and any namespace pipe ends stay live through the bounded child launch.
@@ -1122,7 +1122,7 @@ fn forward_fetch_callback(
     let Content::ScriptEventLoop(info) = &mut content else {
         panic!("Expected script graph")
     };
-    let fault = std::env::var("OCTANE_FETCH_FAULT").unwrap_or_default();
+    let fault = std::env::var("VOLTEIA_FETCH_FAULT").unwrap_or_default();
     assert!(!document || fault.is_empty());
     let failure = (!fault.is_empty()).then(|| {
         (

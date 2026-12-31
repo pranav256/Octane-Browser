@@ -8,9 +8,9 @@ import tempfile
 from pathlib import Path
 from urllib.parse import quote
 
-MARKER = "OCTANE_SERVO_LOADED"
+MARKER = "VOLTEIA_SERVO_LOADED"
 PAGE = "data:text/html," + quote(
-    f"<!doctype html><title>Octane</title><body onload=\"console.log('{MARKER}')\">Control"
+    f"<!doctype html><title>Volteia</title><body onload=\"console.log('{MARKER}')\">Control"
 )
 
 
@@ -40,7 +40,7 @@ def smoke(exe):
     if not re.fullmatch(r"Version: Servo \d+\.\d+\.\d+\S*", version):
         raise RuntimeError(f"Unexpected Servo version: {version!r}")
     print(version)
-    with tempfile.TemporaryDirectory(prefix="octane-servo-") as profile:
+    with tempfile.TemporaryDirectory(prefix="volteia-servo-") as profile:
         output = run(
             exe,
             "--headless",

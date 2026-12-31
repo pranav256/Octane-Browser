@@ -54,7 +54,7 @@ extern "C" int check_child(DWORD parent, const wchar_t *path, uintptr_t pipe, ui
 // Compare the namespace used by ipc-channel with the AppContainer-local one.
 extern "C" DWORD test_pipe(bool local)
 {
-    std::wstring name = local ? LR"(\\.\pipe\LOCAL\Octane.Probe.)" : LR"(\\.\pipe\Octane.Probe.)";
+    std::wstring name = local ? LR"(\\.\pipe\LOCAL\Volteia.Probe.)" : LR"(\\.\pipe\Volteia.Probe.)";
     name += std::to_wstring(GetCurrentProcessId());
     HANDLE server =
         CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
@@ -446,11 +446,11 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
     };
 
     const std::wstring name =
-        L"Octane.Probe." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
+        L"Volteia.Probe." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetTickCount64());
     PSID sid = nullptr;
     if (sandboxed)
     {
-        HRESULT created = CreateAppContainerProfile(name.c_str(), L"Octane test",
+        HRESULT created = CreateAppContainerProfile(name.c_str(), L"Volteia test",
                                                     L"Temporary renderer containment fixture", nullptr, 0, &sid);
         if (FAILED(created))
         {
@@ -555,7 +555,7 @@ static int launch_inherited_ipc_with_pipes(const wchar_t *path, const wchar_t *n
                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (!pipe || pipe == INVALID_HANDLE_VALUE)
         return 7;
-    const std::wstring endpoint = std::wstring(mode) + L" octane-inherited:" +
+    const std::wstring endpoint = std::wstring(mode) + L" volteia-inherited:" +
                                   std::to_wstring(reinterpret_cast<uintptr_t>(pipe)) + L":" +
                                   std::to_wstring(GetCurrentProcessId());
     const int code = launch(path, endpoint.c_str(), sandboxed, pipe, nullptr, input, output);

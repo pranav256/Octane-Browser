@@ -31,7 +31,7 @@ def zero(value):
     return type(value) is int and value == 0
 
 
-def outputs(receipt, manifest):
+def outputs(receipt, manifest, entry):
     require(
         type(receipt) is dict
         and set(receipt)
@@ -68,7 +68,7 @@ def outputs(receipt, manifest):
     require(type(checks) is list and len(checks) == 3, "check count")
     result = []
     for check, name in zip(
-        checks, ["octane-entry-native.exe"] * 2 + ["windows-form-probe.exe"]
+        checks, [entry] * 2 + ["windows-form-probe.exe"]
     ):
         require(
             type(check) is dict and set(check) == {"name", "exit", "output"},
@@ -85,8 +85,10 @@ def validate(receipt, kit):
     require(re.fullmatch("[0-9a-fA-F]{64}", manifest), "kit manifest")
     run = kit["verified"]
     require(zero(run["exit"]) and zero(run["leftovers"]), "kit run")
-    expected = outputs(run["receipt"], manifest)
-    actual = outputs(receipt, manifest)
+    entry = run["receipt"]["checks"][0]["name"]
+    require(entry in ("volteia-entry-native.exe", "octane-entry-native.exe"), "kit entry")
+    expected = outputs(run["receipt"], manifest, entry)
+    actual = outputs(receipt, manifest, entry)
     lines = actual[2].split("\n")
     for line in (
         "container_expected=0 container_observed=0 token_measured=1 child_exit=0",

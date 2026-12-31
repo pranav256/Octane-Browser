@@ -16,7 +16,12 @@ impl Config {
             .unwrap_or_default()
     }
     pub fn from_env() -> Result<Self, String> {
-        let endpoint=std::env::var("OCTANE_MODEL_ENDPOINT").map_err(|_|"Provider not configured. Set OCTANE_MODEL_ENDPOINT and OCTANE_MODEL before launching Octane.")?;
+        Self::from_environment(|name| std::env::var(name).ok())
+    }
+
+    fn from_environment(get: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let endpoint = get("VOLTEIA_MODEL_ENDPOINT").or_else(|| get("OCTANE_MODEL_ENDPOINT"))
+            .ok_or("Provider not configured. Set VOLTEIA_MODEL_ENDPOINT and VOLTEIA_MODEL before launching Volteia.")?;
         let url = url::Url::parse(&endpoint).map_err(|_| "Invalid model endpoint.")?;
         let loopback = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
         if url.host_str().is_none()
@@ -27,14 +32,16 @@ impl Config {
         {
             return Err("Model endpoint must be HTTPS (or loopback HTTP) without URL credentials or query parameters.".into());
         }
-        let model = std::env::var("OCTANE_MODEL").map_err(|_| "OCTANE_MODEL is not configured.")?;
+        let model = get("VOLTEIA_MODEL")
+            .or_else(|| get("OCTANE_MODEL"))
+            .ok_or("VOLTEIA_MODEL is not configured.")?;
         if model.trim().is_empty() {
-            return Err("OCTANE_MODEL is empty.".into());
+            return Err("VOLTEIA_MODEL is empty.".into());
         }
         Ok(Self {
             endpoint,
             model,
-            key: std::env::var("OCTANE_MODEL_API_KEY").ok(),
+            key: get("VOLTEIA_MODEL_API_KEY").or_else(|| get("OCTANE_MODEL_API_KEY")),
         })
     }
 
@@ -76,6 +83,39 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn model_configuration_accepts_legacy_names_and_prefers_volteia() {
+        let legacy = |name: &str| match name {
+            "OCTANE_MODEL_ENDPOINT" => Some("https://example.org/v1/chat/completions".into()),
+            "OCTANE_MODEL" => Some("legacy-model".into()),
+            "OCTANE_MODEL_API_KEY" => Some("fixture-key".into()),
+            _ => None,
+        };
+        let config = Config::from_environment(legacy).unwrap();
+        assert_eq!(config.model, "legacy-model");
+        assert_eq!(config.key.as_deref(), Some("fixture-key"));
+        let current = Config::from_environment(|name| match name {
+            "VOLTEIA_MODEL_ENDPOINT" => Some("https://current.example/v1/chat/completions".into()),
+            "VOLTEIA_MODEL" => Some("current-model".into()),
+            "VOLTEIA_MODEL_API_KEY" => Some("current-key".into()),
+            _ => legacy(name),
+        })
+        .unwrap();
+        assert_eq!(current.model, "current-model");
+        assert_eq!(current.provider(), "https://current.example");
+        assert_eq!(current.key.as_deref(), Some("current-key"));
+        assert!(
+            Config::from_environment(|name| {
+                if name == "VOLTEIA_MODEL_ENDPOINT" {
+                    Some("http://unsafe.example".into())
+                } else {
+                    legacy(name)
+                }
+            })
+            .is_err()
+        );
+    }
+
     use std::{
         io::{BufRead, BufReader, Write},
         net::TcpListener,
@@ -116,7 +156,7 @@ mod tests {
                 let mut bytes = vec![0; length];
                 reader.read_exact(&mut bytes).unwrap();
                 let request: Value = serde_json::from_slice(&bytes).unwrap();
-                assert_eq!(request["model"], "octane-test");
+                assert_eq!(request["model"], "volteia-test");
                 assert!(request["tools"].as_array().unwrap().len() >= 6);
                 let body = response.to_string();
                 write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
@@ -126,7 +166,7 @@ mod tests {
             Config {
                 endpoint,
                 key: None,
-                model: "octane-test".into(),
+                model: "volteia-test".into(),
             },
             worker,
         )

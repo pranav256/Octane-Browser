@@ -7,6 +7,14 @@ const file = new URL('tracker-index.json', import.meta.url);
 const pending = new URL('tracker-index.json.tmp', import.meta.url);
 const index = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {};
 const kinds = ['issues', 'pullRequests'];
+const previousRepository = 'pranav256/Octane-Browser';
+const repository = 'pranav256/Volteia';
+if (index[previousRepository]) {
+  assert(!index[repository], 'Both repository identities exist. Preserve and reconcile their inventories first.');
+  index[repository] = index[previousRepository];
+  index[repository].previousRepositories = [previousRepository];
+  delete index[previousRepository];
+}
 
 async function save() {
   writeFileSync(pending, JSON.stringify(index) + '\n');
@@ -37,7 +45,7 @@ function page(repo, scans) {
   return { query, records: result.data.repository };
 }
 
-for (const repo of ['pranav256/Octane-Browser', 'pranav256/servo-agent-browser', 'servo/servo']) {
+for (const repo of ['pranav256/Volteia', 'pranav256/servo-agent-browser', 'servo/servo']) {
   const entry = index[repo] ??= { items: {} };
   if (!entry.scans || entry.complete) {
     entry.started = new Date().toISOString();
@@ -70,6 +78,9 @@ for (const repo of ['pranav256/Octane-Browser', 'pranav256/servo-agent-browser',
           if (k === 'pullRequests') assert.equal(typeof data.isDraft, 'boolean');
           const old = items[number] ?? entry.unlisted?.[number];
           items[number] = { kind: k, ...data, disposition: old?.updatedAt === data.updatedAt ? old.disposition : 'unreviewed' };
+          const previousUrls = new Set(old?.previousUrls ?? []);
+          if (old?.url && old.url !== data.url) previousUrls.add(old.url);
+          if (previousUrls.size) items[number].previousUrls = [...previousUrls];
           if (entry.unlisted) delete entry.unlisted[number];
           scan.seen?.push(number);
         }

@@ -1,12 +1,12 @@
 [package]
-name = "octane-browser"
+name = "volteia-browser"
 version = "0.1.0"
 edition = "2024"
 description = "A human-first Rust browser with an explicit agent control layer"
 autoexamples = false
 
 [lib]
-name = "octane"
+name = "volteia"
 path = "src/lib.rs"
 
 [[test]]
