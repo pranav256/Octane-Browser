@@ -47,6 +47,13 @@ for (const repo of ['pranav256/Octane-Browser', 'pranav256/servo-agent-browser',
     }]));
   }
   const { scans, items } = entry;
+  for (const k of kinds) {
+    const scan = scans[k];
+    if (scan.done && scan.indexed !== undefined && (scan.indexed !== scan.total || scan.seen)) {
+      // An incremental refresh cannot identify records that disappeared from the listing.
+      scans[k] = { since: null, cursor: null, pages: 0, received: 0, done: false, seen: [] };
+    }
+  }
   try {
     while (kinds.some(k => !scans[k].done)) {
       const { query, records } = page(repo, scans);
@@ -61,8 +68,10 @@ for (const repo of ['pranav256/Octane-Browser', 'pranav256/servo-agent-browser',
           assert.equal(data.url, `https://github.com/${repo}/${k === 'issues' ? 'issues' : 'pull'}/${number}`);
           assert(['OPEN', 'CLOSED', 'MERGED'].includes(data.state));
           if (k === 'pullRequests') assert.equal(typeof data.isDraft, 'boolean');
-          const old = items[number];
+          const old = items[number] ?? entry.unlisted?.[number];
           items[number] = { kind: k, ...data, disposition: old?.updatedAt === data.updatedAt ? old.disposition : 'unreviewed' };
+          if (entry.unlisted) delete entry.unlisted[number];
+          scan.seen?.push(number);
         }
         scan.pages++;
         scan.received += nodes.length;
@@ -76,9 +85,21 @@ for (const repo of ['pranav256/Octane-Browser', 'pranav256/servo-agent-browser',
       await save();
     }
     for (const k of kinds) {
-      scans[k].indexed = Object.values(items).filter(item => item.kind === k).length;
+      const scan = scans[k];
+      if (scan.seen) {
+        const seen = new Set(scan.seen);
+        if (seen.size === scan.total && scan.received === scan.total) {
+          for (const [number, item] of Object.entries(items)) {
+            if (item.kind !== k || seen.has(Number(number))) continue;
+            (entry.unlisted ??= {})[number] = item;
+            delete items[number];
+          }
+          delete scan.seen;
+        }
+      }
+      scan.indexed = Object.values(items).filter(item => item.kind === k).length;
     }
-    entry.complete = kinds.every(k => scans[k].indexed === scans[k].total);
+    entry.complete = kinds.every(k => !scans[k].seen && scans[k].indexed === scans[k].total);
     if (entry.complete) {
       entry.watermark = entry.started;
       delete entry.error;

@@ -7,23 +7,67 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
+function fixture(t, index = {}) {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'octane-tracker-'));
+  const script = join(dir, 'refresh-tracker.mjs');
+  const file = join(dir, 'tracker-index.json');
+  fs.copyFileSync(new URL('./refresh-tracker.mjs', import.meta.url), script);
+  fs.writeFileSync(file, JSON.stringify(index));
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    for (const path of [file, file + '.tmp', script]) fs.rmSync(path, { force: true });
+    fs.rmdirSync(dir);
+  });
+  return { script, file };
+}
+
+test('reconcile only the mismatched inventory and keep unlisted records', async t => {
+  const repo = 'servo/servo';
+  const updatedAt = '2026-12-29T00:00:00Z';
+  const issue = number => ({ number, url: `https://github.com/${repo}/issues/${number}`, title: 'Test', state: 'OPEN', updatedAt });
+  const old = { ...issue(2), kind: 'issues', disposition: 'reviewed' };
+  const { script, file } = fixture(t, { [repo]: {
+    started: updatedAt, complete: false,
+    items: { 1: { ...issue(1), kind: 'issues' }, 2: old, 4: { kind: 'issues' }, 5: { kind: 'pullRequests' } },
+    scans: { issues: { done: true, indexed: 3, total: 2 }, pullRequests: { done: true, indexed: 1, total: 1 } },
+  } });
+  const empty = { nodes: [], totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null } };
+  let requests = 0;
+  t.mock.method(childProcess, 'execFileSync', (_, args) => {
+    const query = args.at(-1);
+    const repository = { issues: empty, pullRequests: empty };
+    if (query.includes('owner:"servo"')) {
+      assert(!query.includes('pullRequests('));
+      assert(query.includes('field:CREATED_AT'));
+      assert(query.includes(++requests === 1 ? 'after:null' : 'after:"next"'));
+      repository.issues = { totalCount: 2, nodes: [issue(requests + 1)],
+        pageInfo: { hasNextPage: requests === 1, endCursor: 'next' } };
+    }
+    return JSON.stringify({ data: { repository } });
+  });
+  syncBuiltinESMExports();
+  const original = process.exitCode;
+  try {
+    await import(pathToFileURL(script));
+    const result = JSON.parse(fs.readFileSync(file, 'utf8'))[repo];
+    assert.equal(requests, 2);
+    assert.equal(result.complete, true);
+    assert.deepEqual(Object.keys(result.items), ['2', '3', '5']);
+    assert.equal(result.items[2].disposition, 'reviewed');
+    assert.deepEqual(Object.keys(result.unlisted), ['1', '4']);
+  } finally {
+    process.exitCode = original;
+  }
+});
+
 for (const [name, code, failures] of [
   ['retry a brief lock', 'EPERM', 1],
   ['stop after six attempts on a persistent lock', 'EPERM', 6],
   ['report other errors immediately', 'ENOSPC', 1],
 ]) {
   test(name, { skip: process.platform !== 'win32' }, async t => {
-    const dir = fs.mkdtempSync(join(tmpdir(), 'octane-tracker-'));
-    const script = join(dir, 'refresh-tracker.mjs');
-    const file = join(dir, 'tracker-index.json');
-    fs.copyFileSync(new URL('./refresh-tracker.mjs', import.meta.url), script);
-    fs.writeFileSync(file, '{}');
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-      for (const path of [file, file + '.tmp', script]) fs.rmSync(path, { force: true });
-      fs.rmdirSync(dir);
-    });
+    const { script, file } = fixture(t);
     const page = { nodes: [], totalCount: 0, pageInfo: { hasNextPage: false, endCursor: null } };
     const repository = { issues: page, pullRequests: page };
     t.mock.method(childProcess, 'execFileSync', () => JSON.stringify({ data: { repository } }));
