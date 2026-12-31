@@ -68,6 +68,39 @@ class ReleaseReceiptTests(unittest.TestCase):
             self.check()
         self.check(mode="Development")
 
+    def test_historical_package_identity(self):
+        self.files["octane-browser.exe"] = self.files.pop("volteia-browser.exe")
+        self.archive = package(self.files)
+        self.stage["file_hashes"] = {
+            name: digest(content) for name, content in self.files.items()
+        }
+        self.stage["zip_sha256"] = digest(self.archive)
+        self.stage["version"] = "Octane 0.1.0 (Servo checkout test)"
+        self.receipt.update(
+            files=self.stage["file_hashes"].copy(),
+            archive_sha256=self.stage["zip_sha256"],
+            version=self.stage["version"],
+        )
+        self.check()
+
+    def test_stage_executable_names(self):
+        for name in ("octane-browser.exe", "unknown.exe"):
+            with self.subTest(name=name):
+                self.stage["file_hashes"][name] = digest(b"app")
+                with self.assertRaisesRegex(ValueError, "stage files"):
+                    self.check()
+                del self.stage["file_hashes"][name]
+        self.stage["file_hashes"]["unknown.exe"] = self.stage["file_hashes"].pop(
+            "volteia-browser.exe"
+        )
+        with self.assertRaisesRegex(ValueError, "stage files"):
+            self.check()
+
+    def test_stage_binary_hash(self):
+        self.stage["binary_sha256"] = digest(b"different")
+        with self.assertRaisesRegex(ValueError, "staged binary"):
+            self.check()
+
     def test_changed_fields(self):
         mutations = {
             "schema": [True, 1.0, 2],

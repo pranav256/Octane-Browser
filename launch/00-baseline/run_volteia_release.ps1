@@ -13,11 +13,11 @@ Set-StrictMode -Version 3
 $expectedZip = '21274ced000bce9e0e29384125e6f0db1afaa3fbbdbb3f501b00d64cf063070f'
 $expectedFiles = @{
     'msvcp140.dll' = '0f885b509a685d2bbfa652fed26b5fb31d88fbdab0a978c641d1c7b8aa460aa9'
-    'volteia-browser.exe' = '9d819785980059dfeefa33d41b6f50a2faeb8655c97887147d904f72c4dd36ec'
+    'octane-browser.exe' = '9d819785980059dfeefa33d41b6f50a2faeb8655c97887147d904f72c4dd36ec'
     'vcruntime140.dll' = 'd5e4d9a3e835fa679450145d6a7d94e36573a509317111904d9b3712c30d9066'
     'vcruntime140_1.dll' = '1f2d41c4aa5db0bc33ebf7b66d72943a817d7ce6cbe880502a9403823633093f'
 }
-$expectedVersion = 'Volteia 0.1.0 (Servo checkout 4d4169d84d9ca1c19f6b915b41fc451aa44b5dda)'
+$expectedVersion = 'Octane 0.1.0 (Servo checkout 4d4169d84d9ca1c19f6b915b41fc451aa44b5dda)'
 $expectedTools = @(
     'browser_tabs', 'browser_read', 'browser_switch_tab', 'browser_navigate', 'browser_new_tab',
     'browser_click', 'browser_fill', 'browser_select', 'browser_scroll', 'browser_wait', 'browser_close_tab'
@@ -43,11 +43,11 @@ function Read-Reply($Child, [string]$Id) {
 }
 
 function Invoke-Probe([string]$Flag) {
-    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $work 'volteia-browser.exe'), $Flag)
+    $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $work 'octane-browser.exe'), $Flag)
     $start.UseShellExecute = $false
     $start.WorkingDirectory = $work
     $start.EnvironmentVariables['PATH'] = "$env:SystemRoot\System32;$env:SystemRoot"
-    $start.EnvironmentVariables['VOLTEIA_PROFILE_DIR'] = $profileDir
+    $start.EnvironmentVariables['OCTANE_PROFILE_DIR'] = $profileDir
     $start.RedirectStandardInput = $true
     $start.RedirectStandardOutput = $true
     $start.RedirectStandardError = $true
@@ -58,7 +58,7 @@ function Invoke-Probe([string]$Flag) {
         if ($Flag -eq '--mcp') {
             $child.StandardInput.WriteLine('{"jsonrpc":"2.0","id":"init","method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-probe","version":"1"}}}')
             $init = Read-Reply $child 'init'
-            if ($init.protocolVersion -cne '2025-06-18' -or $init.serverInfo.name -cne 'volteia-browser' -or
+            if ($init.protocolVersion -cne '2025-06-18' -or $init.serverInfo.name -cne 'octane-browser' -or
                 $init.serverInfo.version -cne '0.1.0' -or $init.capabilities.tools -isnot [pscustomobject]) {
                 throw 'Unexpected MCP server identity or capabilities.'
             }
@@ -75,7 +75,7 @@ function Invoke-Probe([string]$Flag) {
         if (Test-Path -LiteralPath $profileDir) { throw "$Flag created a profile." }
         if ($Flag -eq '--version') {
             $version = $stdout.Result -replace '\r?\n\z', ''
-            if ($version -cne $expectedVersion) { throw 'Unexpected Volteia version.' }
+            if ($version -cne $expectedVersion) { throw 'Unexpected Octane version.' }
             return $version
         }
         if ($stdout.Result.Length -or $list.tools -isnot [array] -or $list.tools.Count -ne $expectedTools.Count) {
@@ -100,7 +100,7 @@ $Archive = Get-LocalPath $Archive
 $Receipt = Get-LocalPath $Receipt
 if (Test-Path -LiteralPath $Receipt) { throw 'Choose a new receipt path.' }
 $runnerHash = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
-$work = Join-Path (Get-LocalPath ([IO.Path]::GetTempPath())) ('volteia-release-' + [guid]::NewGuid())
+$work = Join-Path (Get-LocalPath ([IO.Path]::GetTempPath())) ('octane-release-' + [guid]::NewGuid())
 $profileDir = Join-Path $work 'profile'
 $files = @{}
 Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
