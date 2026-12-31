@@ -4,3 +4,10 @@ __pycache__/
 history.json
 bookmarks.json
 *.tmp
+/target/
+/.runtime/
+/.serena/
+/.eidova/
+/artifacts/
+# The Servo fork is a separate checkout inside the Octane workspace.
+/servo/

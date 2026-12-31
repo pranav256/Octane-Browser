@@ -1,0 +1,45 @@
+[package]
+name = "octane-browser"
+version = "0.1.0"
+edition = "2024"
+description = "A human-first Rust browser with an explicit agent control layer"
+autoexamples = false
+
+[lib]
+name = "octane"
+path = "src/lib.rs"
+
+[[test]]
+name = "servo-native"
+path = "tests/servo_native.rs"
+harness = false
+
+[dependencies]
+dpi = "0.1"
+rand = "0.9"
+euclid = "0.22"
+http = "1"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+servo = { path = "servo/components/servo", version = "=0.9.0", features = ["media-gstreamer"] }
+tao = "=0.38.0"
+url = "2"
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
+
+[patch.crates-io]
+ipc-channel = { path = "servo/third_party/ipc-channel" }
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.dev.package.servo-script]
+codegen-units = 16
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
