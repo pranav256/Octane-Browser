@@ -616,6 +616,8 @@ fn check_isolation(servo: servo::Servo, context: Rc<SoftwareRenderingContext>) {
 
 fn run_page() {
     let mode = std::env::var(MODE).unwrap();
+    let native_http = mode.starts_with("payload-graph-execute-provider-")
+        && std::env::var("VOLTEIA_NATIVE_HTTP").as_deref() == Ok("1");
     let native_memory = mode.starts_with("payload-graph-execute-provider-")
         && std::env::var("VOLTEIA_NATIVE_MEMORY").as_deref() == Ok("1");
     let native = mode.starts_with("payload-graph-execute-provider-")
@@ -630,6 +632,7 @@ fn run_page() {
     preferences.accessibility_enabled = native;
     if mode.starts_with("payload-graph-document-")
         || mode == "payload-graph-execute-provider-sandbox"
+        || native_http
     {
         preferences.intl_locale_override = "en-US".into();
     }
@@ -655,8 +658,13 @@ fn run_page() {
     let http_url = mode
         .starts_with("payload-graph-document-http-")
         .then(|| std::env::var("VOLTEIA_FETCH_URL").unwrap());
+    let target = if native_http {
+        std::env::var("VOLTEIA_FETCH_URL").unwrap()
+    } else {
+        "%23confirmed".into()
+    };
     let native_page = format!(
-        "{PAGE}<a href='%23wrong'>Cancel</a><a aria-label='Continue' href='%23confirmed'>Next</a>"
+        "{PAGE}<a href='%23wrong'>Cancel</a><a aria-label='Continue' href='{target}'>Next</a>"
     );
     let mut url = Url::parse(if let Some(url) = &http_url {
         url
@@ -675,6 +683,9 @@ fn run_page() {
     }
     let mut confirmed = url.clone();
     confirmed.set_fragment(Some("confirmed"));
+    if native_http {
+        confirmed = Url::parse(&target).unwrap();
+    }
     let view = WebViewBuilder::new(&servo, context)
         .delegate(startup.clone())
         .url(url.clone())
@@ -713,6 +724,12 @@ fn run_page() {
             return;
         }
         let title = view.page_title();
+        if native_http && clicked && title.as_deref() == Some("document:ready") {
+            assert_eq!(view.url().as_ref(), Some(&confirmed));
+            eprintln!("startup_graph_native_http=verified role=Link label=Continue document=ready");
+            eprintln!("result:40");
+            return;
+        }
         if let Some(error @ ("worker error" | "two worker errors")) = title.as_deref() {
             assert!(expects_worker_error(&mode));
             assert_eq!(
@@ -734,12 +751,13 @@ fn run_page() {
                     assert_eq!(view.url().as_ref(), Some(&url));
                     servo.forward_accessibility_action(action);
                     clicked = true;
+                    eprintln!("startup_graph_native_click=sent target={confirmed}");
                 }
                 assert!(
                     Instant::now() < deadline,
                     "native link timeout: clicked={clicked}"
                 );
-                if view.url().as_ref() != Some(&confirmed) {
+                if native_http || view.url().as_ref() != Some(&confirmed) {
                     continue;
                 }
                 assert!(clicked);

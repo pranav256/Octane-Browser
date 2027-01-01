@@ -425,7 +425,16 @@ pub fn serve(
     fonts: Option<Arc<FontService>>,
     mut memory: Option<MemoryService>,
 ) {
-    let deadline = Instant::now() + Duration::from_secs(if memory.is_some() { 10 } else { 6 });
+    let deadline = Instant::now()
+        + Duration::from_secs(
+            if std::env::var("VOLTEIA_NATIVE_HTTP").as_deref() == Ok("1") {
+                15
+            } else if memory.is_some() {
+                10
+            } else {
+                6
+            },
+        );
     let (mut allocated, mut refreshed, mut revoked) = (0, 0, 0);
     let mut released = false;
     let mut disconnected = false;

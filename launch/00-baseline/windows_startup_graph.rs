@@ -56,12 +56,16 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 pub fn run(args: &[String]) -> bool {
+    let native_http = matches!(args, [_, flag] if flag == "--native-http");
     let (native, native_memory) = match args {
         [mode, flag]
             if matches!(
                 mode.as_str(),
                 "--execute-provider-control" | "--execute-provider-sandbox"
-            ) && matches!(flag.as_str(), "--native-link" | "--native-memory") =>
+            ) && matches!(
+                flag.as_str(),
+                "--native-link" | "--native-memory" | "--native-http"
+            ) =>
         {
             (true, flag == "--native-memory")
         }
@@ -117,8 +121,8 @@ pub fn run(args: &[String]) -> bool {
                 | "partial-timeout"
         ));
         assert!(rounds == 1 || fetch_fault.is_empty());
-        let fixture = ((fetch && fetch_fault.is_empty()) || document_http)
-            .then(|| fetch_fixture(document_http, rounds));
+        let fixture = ((fetch && fetch_fault.is_empty()) || document_http || native_http)
+            .then(|| fetch_fixture(document_http || native_http, rounds));
         let provider = mode
             .strip_prefix("--namespace-provider-")
             .or_else(|| mode.strip_prefix("--execute-provider-"));
@@ -162,7 +166,8 @@ pub fn run(args: &[String]) -> bool {
             .env(
                 "VOLTEIA_NATIVE_MEMORY",
                 if native_memory { "1" } else { "0" },
-            );
+            )
+            .env("VOLTEIA_NATIVE_HTTP", if native_http { "1" } else { "0" });
         if native_memory {
             command.env("RUST_LOG", "profile_traits=warn,net_traits=warn");
         }
@@ -279,9 +284,11 @@ pub fn run(args: &[String]) -> bool {
         );
         if execute {
             if native {
-                assert!(stderr.contains(
+                assert!(stderr.contains(if native_http {
+                    "startup_graph_native_http=verified role=Link label=Continue document=ready"
+                } else {
                     "startup_graph_native_link=verified role=Link label=Continue fragment=confirmed"
-                ));
+                }));
             }
             if native_memory {
                 assert!(!stderr.contains("Error communicating with the memory profiler thread"));
@@ -341,7 +348,10 @@ pub fn run(args: &[String]) -> bool {
             assert!(stderr.contains("startup_graph_worker_blob_release=verified"));
             assert!(stderr.contains("startup_graph_worker_blob_release=received"));
             assert!(stderr.contains("startup_graph_worker_services=joined"));
-            assert_eq!(stdout.matches("broker_runtime_ready bootstrap=").count(), 5);
+            assert_eq!(
+                stdout.matches("broker_runtime_ready bootstrap=").count(),
+                if native_http { 6 } else { 5 }
+            );
             assert_eq!(
                 stdout
                     .matches("broker_cleanup accepted=3 claimed=3 closed=0 verified=1")
@@ -419,7 +429,11 @@ pub fn run(args: &[String]) -> bool {
                 stdout
                     .matches("broker_cleanup accepted=1 claimed=1 closed=0 verified=1")
                     .count(),
-                if worker_relay { 4 } else { rounds + 1 }
+                if worker_relay {
+                    if native_http { 6 } else { 4 }
+                } else {
+                    rounds + 1
+                }
             );
             assert!(stdout.contains("receiver_bound=true"));
             assert!(stdout.contains("broker_cross_phase_replay_refused=1"));
@@ -458,6 +472,76 @@ pub fn run(args: &[String]) -> bool {
         )));
         if sandboxed {
             assert!(stdout.contains("profile_cleanup=0x00000000"));
+        }
+        assert_eq!(
+            stdout.matches("broker_navigation_budget_ms=15000").count(),
+            if native_http { 2 } else { 0 }
+        );
+        if native_http {
+            let documents = if sandboxed { 2 } else { 1 };
+            for (marker, count) in [
+                ("startup_graph_execution=completed", 2),
+                ("startup_graph_document_fetch=forwarded", documents),
+                (
+                    "startup_graph_document_request_refusals=15 verified=true",
+                    documents,
+                ),
+                ("startup_graph_navigation_relay=joined", documents),
+                ("startup_graph_document_origin=exact", 1),
+                (
+                    "startup_graph_native_click=sent target=http://127.0.0.1:",
+                    1,
+                ),
+            ] {
+                assert_eq!(stderr.matches(marker).count(), count, "{marker}");
+            }
+            for marker in [
+                format!(
+                    "startup_graph_child=ScriptEventLoop sandboxed={sandboxed} prefs_bytes=262144 verified=true"
+                ),
+                format!("startup_graph_parent=verified sandboxed={sandboxed} trusted_proxy=true"),
+            ] {
+                assert_eq!(stderr.matches(&marker).count(), 2, "{marker}");
+            }
+            for (marker, count) in [
+                ("broker_exports_verified=1 rejected=13", 2),
+                (
+                    "broker_exports_verified=1 rejected=16",
+                    if sandboxed { 4 } else { 1 },
+                ),
+                (
+                    "broker_exports_verified=3 rejected=16",
+                    if sandboxed { 2 } else { 0 },
+                ),
+                (
+                    "broker_cross_phase_replay_refused=1",
+                    if sandboxed { 6 } else { 1 },
+                ),
+                (
+                    "broker_runtime_destination_refusals=6 verified=1",
+                    documents,
+                ),
+            ] {
+                assert_eq!(stdout.matches(marker).count(), count, "{marker}");
+            }
+            assert_eq!(
+                stdout.matches(&format!(
+                    "container_expected={token} container_observed={token} token_measured=1 child_exit=0"
+                )).count(),
+                2
+            );
+            assert_eq!(
+                stdout
+                    .matches(&format!(
+                        "broker_parent_access_after={}",
+                        if sandboxed { 5 } else { 0 }
+                    ))
+                    .count(),
+                if sandboxed { 8 } else { 3 }
+            );
+            if sandboxed {
+                assert_eq!(stdout.matches("profile_cleanup=0x00000000").count(), 2);
+            }
         }
         return true;
     }
@@ -1031,7 +1115,6 @@ fn check_document_requests(expected: &net_traits::request::RequestBuilder, opaqu
     };
     assert_eq!(expected.headers["accept-language"], "en-US");
     assert!(valid(expected.clone()));
-    assert!(opaque);
     let value = serde_json::to_value(expected).unwrap();
     for (path, replacement) in [
         ("/credentials_mode", serde_json::json!("Omit")),
@@ -1062,7 +1145,7 @@ fn check_document_requests(expected: &net_traits::request::RequestBuilder, opaqu
     let mut altered = expected.clone();
     altered.client.as_mut().unwrap().origin =
         Origin::Origin(servo_url::ImmutableOrigin::new_opaque());
-    assert!(valid(altered.clone()));
+    assert_eq!(valid(altered.clone()), opaque);
     assert!(!valid_document_request(
         &CoreResourceMsg::Fetch(altered, FetchChannels::ResponseMsg(callback())),
         expected,
@@ -1128,6 +1211,9 @@ fn check_document_requests(expected: &net_traits::request::RequestBuilder, opaqu
         opaque
     ));
     eprintln!("startup_graph_document_request_refusals=15 verified=true");
+    if !opaque {
+        eprintln!("startup_graph_document_origin=exact");
+    }
 }
 
 type NamespacePipes = (std::io::PipeReader, std::io::PipeWriter);
@@ -1691,8 +1777,30 @@ pub fn forward(token: String, mode: &str) {
     let (sender, receiver) = ipc::channel::<Content>().unwrap();
     IpcSender::connect(token).unwrap().send(sender).unwrap();
     let mut content = receiver.try_recv_timeout(Duration::from_secs(5)).unwrap();
+    let followup = if std::env::var("VOLTEIA_NATIVE_HTTP").as_deref() == Ok("1") {
+        let Content::ScriptEventLoop(info) = &content else {
+            panic!("Expected navigation script graph")
+        };
+        // shortcut: this fixture has exactly two event loops, replace before extending it.
+        match info.initial_script_state.id.to_string().as_str() {
+            "1" => false,
+            "2" => true,
+            other => panic!("Unexpected navigation event loop {other}"),
+        }
+    } else {
+        false
+    };
+    let mode = if followup {
+        if sandboxed {
+            "payload-graph-document-http-sandbox"
+        } else {
+            "payload-graph-document-http-control"
+        }
+    } else {
+        mode
+    };
     let native = content.prefs().accessibility_enabled;
-    let fonts = native.then(|| {
+    let fonts = (native && !followup).then(|| {
         let Content::ScriptEventLoop(info) = &content else {
             panic!("Expected script graph")
         };

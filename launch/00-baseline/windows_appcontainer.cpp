@@ -352,7 +352,19 @@ static int launch(const wchar_t *path, const wchar_t *endpoint, bool sandboxed, 
         if (token)
             CloseHandle(token);
         const auto start = GetTickCount64();
-        const auto deadline = start + 5000;
+        ULONGLONG timeout_ms = 5000;
+#ifdef BROKERED_IPC_PROBE
+        wchar_t native_http[2]{};
+        if ((std::wcsncmp(endpoint, L"brokered-provider-execute ", 26) == 0 ||
+             std::wcsncmp(endpoint, L"brokered-document ", 18) == 0) &&
+            GetEnvironmentVariableW(L"VOLTEIA_NATIVE_HTTP", native_http, 2) == 1 && native_http[0] == L'1')
+        {
+            // The original document stays alive until the second document completes.
+            timeout_ms = 15000;
+            std::printf("broker_navigation_budget_ms=15000\n");
+        }
+#endif
+        const auto deadline = start + timeout_ms;
         bool resumed = measured && (is_container != 0) == sandboxed && ResumeThread(child.hThread) != DWORD(-1);
 #ifdef ENDPOINT_TRANSFER_PROBE
         const bool malformed = std::wcscmp(endpoint, L"brokered malformed") == 0;
