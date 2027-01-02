@@ -4,13 +4,13 @@
 
 A Rust desktop browser for people and AI agents, built on Servo, with vertical tabs, spaces and an optional assistant. The active branch is `rust-rewrite`. The original Python/PyQt browser remains on `python-legacy` and in the unchanged `main` history.
 
-**Experimental Servo migration:** The active Rust application embeds pinned [Servo 0.9.0](https://servo.org/) directly. Native chrome/page composition, the authenticated bridge, approvals, pointer/IME input, tab state retention and split-pane focus run in an isolated hidden Windows fixture. WebView2 was rejected as the product architecture; the previous source and executable are preserved under `.runtime/`.
+**Experimental Servo migration:** The active Rust application embeds pinned [Servo 0.10.0](https://servo.org/) directly. Native chrome/page composition, the authenticated bridge, approvals, pointer/IME input, tab state retention and split-pane focus run in an isolated hidden Windows fixture. WebView2 was rejected as the product architecture; the previous source and executable are preserved under `.runtime/`.
 
-Servo 0.9.0 does not provide its built-in renderer sandbox on Windows. Qualification uses local fixture content; general browsing is not qualified. Full uBlock Origin, the Servo download pipeline, autoplay and persistent tab mute enforcement remain unfinished. The old WebView2 results below do not qualify those features on Servo.
+Servo 0.10.0 does not provide its built-in renderer sandbox on Windows. Qualification uses local fixture content; general browsing is not qualified. Full uBlock Origin, the Servo download pipeline, autoplay and persistent tab mute enforcement remain unfinished. The old WebView2 results below do not qualify those features on Servo.
 
 ## Build and exercise Servo
 
-For engine development, keep the [Servo fork](https://github.com/pranav256/servo-agent-browser) in `servo/` at the Volteia root. It has its own Git history (`git -C servo status`). A fresh Volteia clone does not include this folder. The application builds against `servo/components/servo`. Use fork revision `b2782a567d0d71d36429b9eb04b9695db75087c4`, which the build checks in `build.rs`. Run `scripts\servo.cmd run -- --version` after a debug build to check the compiled checkout revision with the runtime on PATH. Local source edits can change behavior without changing that revision.
+For engine development, keep the [Servo fork](https://github.com/pranav256/servo-agent-browser) in `servo/` at the Volteia root. It has its own Git history (`git -C servo status`). A fresh Volteia clone does not include this folder. The application builds against `servo/components/servo`. Use fork revision `c912346c9e5730c96254cd371cf10a5eae529c32`, which the build checks in `build.rs`. Run `scripts\servo.cmd run -- --version` after a debug build to check the compiled checkout revision with the runtime on PATH. Local source edits can change behavior without changing that revision.
 
 Use an x64 MSVC Rust toolchain, Visual Studio C++ Build Tools with CMake/Ninja, and LLVM containing `clang-cl.exe`, `lld-link.exe` and `libclang.dll`. The local wrapper uses the verified portable LLVM installation at `.runtime/llvm/bin`; set `VOLTEIA_LLVM` to an equivalent installation elsewhere. It sets compiler paths only for that command, defaults to two build jobs and writes to `target/servo`. Keep one heavy build running at a time and use `-j 1` when memory is tight.
 
@@ -43,7 +43,7 @@ Restored background tabs do not create renderer surfaces until selected. Loaded 
 The fixture invokes `scripts/measure-memory.ps1` for one loaded page, two loaded split pages, and the same two pages with one hidden. These are short samples of an unoptimized build on local content. Each report includes the root and all current content descendants, excluding the measurement helper. Private working set, total working set and private committed bytes are reported separately. Total working set can double-count shared pages; committed bytes are not resident RAM. No real-site, release-build or long-session savings claim follows from these samples.
 
 ```powershell
-powershell -NoProfile -File scripts/measure-memory.ps1 -RootProcess <PID> -RuntimeVersion 'Servo 0.9.0'
+powershell -NoProfile -File scripts/measure-memory.ps1 -RootProcess <PID> -RuntimeVersion 'Servo 0.10.0'
 ```
 
 The prior browser profile format and optional assistant/MCP configuration below remain in use. Website engine storage now lives in the profile's `servo` directory; prior WebView2 cookies and sessions have not been migrated. No release, push or deployment is implied by this local build.

@@ -1,5 +1,5 @@
 fn main() {
-    const SERVO_REVISION: &str = "b2782a567d0d71d36429b9eb04b9695db75087c4";
+    const SERVO_REVISION: &str = "c912346c9e5730c96254cd371cf10a5eae529c32";
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=servo/.git/HEAD");
     let reference = std::fs::read_to_string("servo/.git/HEAD").expect("Read Servo HEAD");

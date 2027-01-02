@@ -47,7 +47,7 @@ def prepare(workspace, destination):
         return Path(os.path.relpath(workspace / path, destination)).as_posix()
 
     dependencies = "\n".join(
-        f'{name} = {{ path = {json.dumps(relative("servo/" + path))}, version = "=0.9.0" }}'
+        f'{name} = {{ path = {json.dumps(relative("servo/" + path))}, version = "=0.10.0" }}'
         for name, path in LOCAL_PACKAGES.items()
     )
     manifest = f'''[package]

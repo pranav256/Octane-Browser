@@ -539,7 +539,7 @@ impl Fixture {
                 "-RootProcess",
                 &std::process::id().to_string(),
                 "-RuntimeVersion",
-                concat!("Servo 0.9.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),
+                concat!("Servo 0.10.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),
                 "-OutputFile",
             ])
             .arg(&file)
@@ -753,7 +753,7 @@ pub(crate) fn native_real_site(label: &str, url: &str) {
     let memory = fixture.measure_memory(&format!("real-site-{label}"));
     let sample = &memory["samples"][0];
     let report = json!({
-        "label":label,"url":url,"runtime":concat!("Servo 0.9.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),
+        "label":label,"url":url,"runtime":concat!("Servo 0.10.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),
         "build":if cfg!(debug_assertions) { "development" } else { "optimized" },
         "scope":"Hidden production App with an isolated temporary profile and disabled native protection. Local fixture first, then navigation to the real URL. Wall times exclude physical input/display scanout; page scripts may throttle timers in hidden windows.",
         "startupMs":startup_ms,"readyMs":ready_ms,"loadPaints":load_paints,
@@ -896,7 +896,7 @@ pub(crate) fn native_performance(label: &str) {
         && frame_summary["p95Ms"].as_f64().unwrap() <= 16.7
         && max_private_mib <= 300.0;
     let report = json!({
-        "label":label,"runtime":concat!("Servo 0.9.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),"build":if cfg!(debug_assertions) { "development" } else { "optimized" },
+        "label":label,"runtime":concat!("Servo 0.10.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),"build":if cfg!(debug_assertions) { "development" } else { "optimized" },
         "scope":"Hidden production App with production animation/idle wait policy (35s timeout guard). Local no-store page for clicks/address; then chrome-only new tab for native panel controls, production paint+present timing and memory. Excludes physical input/display scanout. Frame timings exclude waiting for rendering work to arrive. No screenshot readback inside timed controls. Memory helper is pumped separately at10ms.",
         "startupReadyMs":startup_ms,"pageClick":click_summary,"addressInput":address_summary,"newtabControl":newtab_summary,"paintAndPresent":frame_summary,"memory":memory,
         "diagnosticBudgets":{"inputP95Ms":100,"paintP95Ms":16.7,"privateWorkingSetMiB":300,"status":"Provisional local diagnostic targets, not a Brave comparison or release guarantee."},"passed":passed
@@ -1520,7 +1520,7 @@ pub(crate) fn native_bridge_approvals_and_page_state() {
     fixture.until(|app| !app.overlay);
     assert_eq!(fixture.chrome_script("true"), true);
     let report = json!({
-        "platform":concat!("Windows direct Servo 0.9.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),
+        "platform":concat!("Windows direct Servo 0.10.0 checkout ", env!("VOLTEIA_SERVO_REVISION")),
         "scope":"Real App constructor, authenticated bridge and production chrome. Hidden isolated parent with local pages only. Approval buttons activated by fixture JavaScript; page and address input routed through App::input. Protection toggles test a temporary request gate while full uBlock is unavailable.",
         "checks":["snapshot excludes input values/password/hidden text","snapshot reports semantic roles, selected options and same-origin frame controls","page scroll is coordinate-free and returns resulting scroll position","frame-scoped click is approval-gated and changes frame state","select option is approval-gated and its selected state is visible after re-read","browser_wait resolves a delayed visible-text condition","website messages have no privileged IPC handler","denial preserves page","approved click changes native DOM","consumed reference rejected","approved fill fires page input handler","sensitive action rejected without approval","changed control rejected after approval","navigation denial and approval","expired approval rejected (test clock shortened)","address navigation cancels pending action","tab list/switch/close actions use the authenticated bridge","settings persist and a new native tab opens","16 restored background tabs create no renderer surfaces","native pointer click and Unicode IME input reach page handlers","tab switching retains edited DOM without reloading","split-pane pointer focuses the correct page","publish preserves an unsent address draft","chrome icon images decode at both widths","Settings actions remain inside visible dialog at both widths","protection gate blocks new fetches before server contact across enable/disable/re-enable"],
         "captures":{"widths":[1024,1440],"logicalHeight":920,"devicePixelRatio":fixture.app.window.scale_factor(),"states":["web-page","approval","new-tab","assistant","settings"],"extra":["split-1440"]},

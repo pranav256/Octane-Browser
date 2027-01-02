@@ -25,7 +25,7 @@ class PrepareStartupGraphTests(unittest.TestCase):
                 b'[package]\nname = "ipc-channel"\nversion = "0.23.2"\n',
         }
         files.update({f"servo/{path}/Cargo.toml":
-                      f'[package]\nname = "{name}"\nversion = "0.9.0"\n'.encode()
+                      f'[package]\nname = "{name}"\nversion = "0.10.0"\n'.encode()
                       for name, path in probe.LOCAL_PACKAGES.items()})
         for name, content in files.items():
             path = self.workspace / name
@@ -44,7 +44,7 @@ class PrepareStartupGraphTests(unittest.TestCase):
         manifest = tomllib.loads((self.destination / "Cargo.toml").read_text(encoding="utf-8"))
         for name, source in probe.LOCAL_PACKAGES.items():
             dependency = manifest["dependencies"][name]
-            self.assertEqual(dependency["version"], "=0.9.0")
+            self.assertEqual(dependency["version"], "=0.10.0")
             self.assertEqual((self.destination / dependency["path"]).resolve(),
                              self.workspace / "servo" / source)
         self.assertEqual(manifest["dependencies"]["ipc-channel"], "=0.23.2")

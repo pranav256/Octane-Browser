@@ -236,9 +236,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.54"
+version = "0.4.58"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c31224bd2c09447484a1143f2fc1d871eb405789859c8e5470a3e7f95f40a18"
+checksum = "ab8bb4a269271cc11658dd28c8f9910cac0fa23f57ac65c7bd256187850cea2e"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -640,7 +640,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ecb53484c9c167ba674026b656d8a27d7657a58e6066aa902bfb1a4aa00ae20"
 dependencies = [
  "clap",
- "heck 0.5.0",
+ "heck",
  "indexmap 2.15.0",
  "log",
  "proc-macro2",
@@ -784,9 +784,9 @@ checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
 
 [[package]]
 name = "clipboard-win"
-version = "5.5.0"
+version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f"
+checksum = "6972a9d60fcd316c19fb3fd476a164a844692b6941f705552e4787a66217f44c"
 dependencies = [
  "error-code",
 ]
@@ -842,9 +842,9 @@ dependencies = [
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.49"
+version = "0.4.52"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f938fc0d88fbe2c8d6f0e1ba96ba1165d89ff698e98468cd019d92cff2ecd367"
+checksum = "6ba363fec45cbd5944413bb1d1db2672c881e72b75a0a05961ed721a855bce97"
 dependencies = [
  "brotli",
  "compression-core",
@@ -1128,7 +1128,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1679,6 +1679,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "filtra"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4fe2f96c3e8a70b25d12e19aee14e2680d8a8655e568debdc42803873014adc"
+dependencies = [
+ "filtra_core",
+ "filtra_kernels",
+ "filtra_types",
+]
+
+[[package]]
+name = "filtra_core"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4d882e6081d3977a22432dd752f4b031e0ec36b0dc7b038dd245b48c79b59a85"
+dependencies = [
+ "filtra_types",
+]
+
+[[package]]
+name = "filtra_kernels"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "db6d702fd6fdb7ee6853aa518ede0e9eeb872f3ae0808e461d9f9c0ab2b851dc"
+dependencies = [
+ "fearless_simd",
+ "filtra_core",
+ "filtra_types",
+]
+
+[[package]]
+name = "filtra_types"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41f1c187a92e1ee39a2e70ca7c569d53302c13ed721cce8deefe834595263d9f"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2176,7 +2213,7 @@ version = "0.22.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4014e54e2049108c93cf278b64e89f490849402e09b455a25dfa2098cc35093"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "proc-macro2",
  "quote",
  "syn 3.0.10",
@@ -2203,7 +2240,7 @@ dependencies = [
  "hashbrown 0.17.2",
  "log",
  "peniko",
- "skrifa",
+ "skrifa 0.49.0",
  "smallvec",
  "vello_common",
 ]
@@ -2265,7 +2302,7 @@ dependencies = [
  "num-integer",
  "num-rational",
  "option-operations",
- "pastey 0.2.3",
+ "pastey 0.2.4",
  "pin-project-lite",
  "smallvec",
  "thiserror 2.0.21",
@@ -2626,7 +2663,20 @@ checksum = "865dcc4105d51c323d8fedbb2d75b5e9c8ecddf5613f74c82f851d0afbc97114"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "read-fonts",
+ "read-fonts 0.46.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
+name = "harfrust"
+version = "0.16.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d29463af2039b1bd7ccf60cb9f11fafbfe14b18ab6fb1790dab57aba456e155f"
+dependencies = [
+ "bitflags 2.13.2",
+ "bytemuck",
+ "read-fonts 0.47.0",
  "smallvec",
  "yoke",
 ]
@@ -2648,15 +2698,6 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "foldhash 0.2.0",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
@@ -2668,11 +2709,11 @@ dependencies = [
 
 [[package]]
 name = "hashlink"
-version = "0.11.1"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "824e001ac4f3012dd16a264bec811403a67ca9deb6c102fc5049b32c4574b35f"
+checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
 dependencies = [
- "hashbrown 0.16.1",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -2698,12 +2739,6 @@ checksum = "54b4a22553d4242c49fddb9ba998a99962b5cc6f22cb5a3482bec22522403ce4"
 dependencies = [
  "http",
 ]
-
-[[package]]
-name = "heck"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
 
 [[package]]
 name = "heck"
@@ -3407,9 +3442,9 @@ dependencies = [
 
 [[package]]
 name = "inventory"
-version = "0.3.27"
+version = "0.3.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
+checksum = "788ca6fc4011e5807409aa60950a718845b4e834e6d6aa65163a23a576bc6a41"
 dependencies = [
  "rustversion",
 ]
@@ -3466,6 +3501,15 @@ name = "itertools"
 version = "0.15.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc"
+dependencies = [
+ "either",
+]
+
+[[package]]
+name = "itertools"
+version = "0.16.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "de7aab33a5f321dcd218eee5771b2b5fab21fcc09c39b40b7e2adb8fd882bfe8"
 dependencies = [
  "either",
 ]
@@ -3774,12 +3818,13 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.36.0"
+version = "0.41.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95b4103cffefa72eb8428cb6b47d6627161e51c2739fc5e3b734584157bc642a"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
 dependencies = [
  "cc",
  "pkg-config",
+ "sqlite-wasm-rs",
  "vcpkg",
 ]
 
@@ -3980,9 +4025,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs"
-version = "0.28.0"
+version = "0.29.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1afd2f24cf023a6da81deaf9c4b48903b2871911cec60ba7c60cbb51cf72bc57"
+checksum = "3552335ad94d4d0a3def286e95ecb3ff32642b990a131ddf7d7a2294b068f8c0"
 dependencies = [
  "bindgen",
  "cc",
@@ -3995,9 +4040,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_collator_glue"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e275e550f4442566f33f59e0a33188d1109f1d034e8707c10936656a9c5791"
+checksum = "2344ac2890c4d68e62e0274d279f26ae48f0719bf2c85ff84e3b7b216f8fbdd2"
 dependencies = [
  "arraystring",
  "arrayvec",
@@ -4010,9 +4055,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_collator"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "be53f9fc168e9d48106bd0d04b0b1bc0262c17f692219ac1b6d88001ee60c596"
+checksum = "7aedd006d85dc7ceae3d61f535bc7655f2ea9dceb450a63c77ae13b59246dfaf"
 dependencies = [
  "displaydoc",
  "icu_locale",
@@ -4032,15 +4077,15 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_collator_data"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f427accbb65d5351a3a88a28d9b6a518ef096fef639e9215eb8b2fbbbff9d8ec"
+checksum = "a8d772196befdc9b7540245a19330248b0df513dd059f0c99e4159ec19205c31"
 
 [[package]]
 name = "mozjs_icu_collections"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c5a069092b63aa1f554ada5002d6e0bcc75821010e78c2602d0f31adf295449a"
+checksum = "2572ee175aefc36de6feea70a766814a020e46932b23bdbd71e77ec9cff27707"
 dependencies = [
  "displaydoc",
  "icu_casemap",
@@ -4056,9 +4101,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_normalizer"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fee24045da5c2aa58790aa6b2453197dc1a97395f7a6e5543f0788fedeea3764"
+checksum = "b33bd71791caba772824fca7f83b858e5137c85d8b49c1034a3f289c4463bf5e"
 dependencies = [
  "displaydoc",
  "icu_properties",
@@ -4075,15 +4120,15 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_normalizer_data"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "035ad9c1d0a4ac79c8e2ca0aa93e5ca7730d3ad427b23e9b88f22b4bbe6fcdd0"
+checksum = "69728297414b7b76d21ff86df251c0cb1bfbe130046356fbb64042589b9e7e9c"
 
 [[package]]
 name = "mozjs_locale_glue"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b4b103aab2b469b83eb95a09964499fb18442006cf16924ce52549186ce9c035"
+checksum = "f55b2f6aff1e421dbf5c53e35901214695a9b1428ed1594cb8918484f4dfee0b"
 dependencies = [
  "cbindgen",
  "icu_locale",
@@ -4091,9 +4136,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_normalizer_glue"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a428ccf6e9aaeb47c5f448ce300786014b27326676ce3ababc547624929386ad"
+checksum = "ae45f4c92e2e2033da247dd780ea24907e61948ad85020893bc0cede5880c693"
 dependencies = [
  "cbindgen",
  "encoding_rs",
@@ -4104,9 +4149,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_properties_glue"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "23cb05ce374b3e39a3582f37741d934c4dc668b119597aa445169fcde130372f"
+checksum = "d90a87de79b29b99d9346f7711a371324e4c612d7be8c6abf265eaa1ea856bf0"
 dependencies = [
  "cbindgen",
  "icu_casemap",
@@ -4116,9 +4161,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_sys"
-version = "153.8.0-0"
+version = "153.9.0-1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c908d60b1ec57e192d370d84f91778e0c7b13b01d59b89e3defa3097d11e37f7"
+checksum = "f4ae266feb732ab6d29df57898beb22cb252816debe2c4e42577ef74b2053c6e"
 dependencies = [
  "bindgen",
  "cc",
@@ -4139,9 +4184,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_unicode_bidi_ffi"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "102819b84f79224fe33f6621f760b2f9c49d384b2a7d83ca8cab43614f4ea9a9"
+checksum = "f825ad7bef685ca151f8b2082208bbb544a25e59a63f52841d1dbdc4816cb100"
 dependencies = [
  "cbindgen",
  "icu_properties",
@@ -4150,18 +4195,18 @@ dependencies = [
 
 [[package]]
 name = "mozjs_utf16_iter"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "15a0c743a41faddddf616fc9351129284668d1330368dbd0df7cc7cc5721b5a0"
+checksum = "0bd9762946fefc2855cf9b7878d9246cab1589cc26dc293c2b18493277efc594"
 dependencies = [
  "utf_types",
 ]
 
 [[package]]
 name = "mozjs_utf8_iter"
-version = "153.8.0"
+version = "153.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ea271637415c2439bfa4b6fb037674fb76bca2d3ea73e7ddf27f0a786d702007"
+checksum = "44411c7b0c9507cfc5320e0ac82f0be3733f6f153a196399c8e0d380fc5f1c5e"
 dependencies = [
  "utf_types",
 ]
@@ -4731,7 +4776,7 @@ version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "aca39cf52b03268400c16eeb9b56382ea3c3353409309b63f5c8f0b1faf42754"
 dependencies = [
- "pastey 0.2.3",
+ "pastey 0.2.4",
 ]
 
 [[package]]
@@ -4819,9 +4864,9 @@ checksum = "35fb2e5f958ec131621fdd531e9fc186ed768cbe395337403ae56c17a74c68ec"
 
 [[package]]
 name = "pastey"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
+checksum = "7a28d003a040eac4d70a6c40185593e79451f27a6e870dcdfb90b53fa7b2083b"
 
 [[package]]
 name = "peek-poke"
@@ -5417,6 +5462,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "read-fonts"
+version = "0.47.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a39d2f8f681030a7bcbbcf3e8568775ac2393afd51401a2e2133ee89e3953897"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "font-types",
+ "once_cell",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
 name = "realfft"
 version = "3.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5531,11 +5590,11 @@ dependencies = [
 
 [[package]]
 name = "resvg"
-version = "0.50.0"
+version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77bb4b284cf8a5c8ae721594af53387fb755d2196fddb32b2acfb4fa9251fa0c"
+checksum = "30b1d5d388d99fc4d575e4bb7c649638990e4468b1f4ac17ac6a92f974f96851"
 dependencies = [
- "bytemuck",
+ "filtra",
  "gif",
  "image-webp",
  "log",
@@ -5581,11 +5640,10 @@ dependencies = [
 
 [[package]]
 name = "rsqlite-vfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "hashbrown 0.16.1",
  "thiserror 2.0.21",
 ]
 
@@ -5621,9 +5679,9 @@ dependencies = [
 
 [[package]]
 name = "rusqlite"
-version = "0.38.0"
+version = "0.44.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1c93dd1c9683b438c392c492109cb702b8090b2bfc8fed6f6e4eb4523f17af3"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator",
@@ -5631,7 +5689,6 @@ dependencies = [
  "hashlink",
  "libsqlite3-sys",
  "smallvec",
- "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -5826,39 +5883,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
-name = "sea-query"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "546040c653a705e60ec65ecd3191a809603734bebbc225775916dea9ae409b31"
-dependencies = [
- "sea-query-derive",
-]
-
-[[package]]
-name = "sea-query-derive"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0b0f466921cdd3cf4b89d5c3ac2173dba89a873ab395b123a645de181ec7537"
-dependencies = [
- "darling 0.20.11",
- "heck 0.4.1",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "sea-query-rusqlite"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ec6038023c8517c623e5bf9606b3c54d40bc8296bb6b2986040428dd84deddd"
-dependencies = [
- "rusqlite",
- "sea-query",
-]
-
-[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5884,7 +5908,7 @@ dependencies = [
 [[package]]
 name = "selectors"
 version = "0.44.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "bitflags 2.13.2",
  "cssparser",
@@ -6018,7 +6042,7 @@ dependencies = [
 
 [[package]]
 name = "servo"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -6083,7 +6107,7 @@ dependencies = [
 
 [[package]]
 name = "servo-allocator"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "libc",
  "windows-sys 0.101.0",
@@ -6091,7 +6115,7 @@ dependencies = [
 
 [[package]]
 name = "servo-background-hang-monitor"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "backtrace",
  "crossbeam-channel",
@@ -6105,7 +6129,7 @@ dependencies = [
 
 [[package]]
 name = "servo-background-hang-monitor-api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde",
  "servo-base",
@@ -6113,7 +6137,7 @@ dependencies = [
 
 [[package]]
 name = "servo-base"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "crossbeam-channel",
@@ -6139,7 +6163,7 @@ dependencies = [
 
 [[package]]
 name = "servo-canvas"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -6164,7 +6188,7 @@ dependencies = [
 
 [[package]]
 name = "servo-canvas-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "euclid",
@@ -6186,7 +6210,7 @@ dependencies = [
 
 [[package]]
 name = "servo-config"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "num_enum",
  "serde",
@@ -6198,7 +6222,7 @@ dependencies = [
 
 [[package]]
 name = "servo-config-macro"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6208,7 +6232,7 @@ dependencies = [
 
 [[package]]
 name = "servo-constellation"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "backtrace",
@@ -6252,7 +6276,7 @@ dependencies = [
 
 [[package]]
 name = "servo-constellation-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "base64 0.23.1",
@@ -6287,14 +6311,14 @@ dependencies = [
 
 [[package]]
 name = "servo-default-resources"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "servo-embedder-traits",
 ]
 
 [[package]]
 name = "servo-deny-public-fields"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -6303,7 +6327,7 @@ dependencies = [
 
 [[package]]
 name = "servo-devtools"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "atomic_refcell",
  "base64 0.23.1",
@@ -6332,7 +6356,7 @@ dependencies = [
 
 [[package]]
 name = "servo-devtools-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "http",
@@ -6349,7 +6373,7 @@ dependencies = [
 
 [[package]]
 name = "servo-dom-struct"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "prettyplease",
  "proc-macro2",
@@ -6359,7 +6383,7 @@ dependencies = [
 
 [[package]]
 name = "servo-embedder-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "bitflags 2.13.2",
@@ -6393,7 +6417,7 @@ dependencies = [
 
 [[package]]
 name = "servo-fonts"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -6404,11 +6428,11 @@ dependencies = [
  "font-types",
  "fontsan",
  "freetype-sys",
- "harfrust",
+ "harfrust 0.15.0",
  "hashlink",
  "icu_locale_core",
  "icu_properties",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "libc",
  "log",
  "malloc_size_of_derive",
@@ -6421,7 +6445,7 @@ dependencies = [
  "ohos-deviceinfo",
  "parking_lot",
  "postcard",
- "read-fonts",
+ "read-fonts 0.46.0",
  "rustc-hash",
  "serde",
  "servo-allocator",
@@ -6435,7 +6459,7 @@ dependencies = [
  "servo-tracing",
  "servo-url",
  "servo_arc",
- "skrifa",
+ "skrifa 0.49.0",
  "smallvec",
  "stylo",
  "stylo_atoms",
@@ -6451,26 +6475,27 @@ dependencies = [
 
 [[package]]
 name = "servo-fonts-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "atomic_refcell",
  "dwrote",
  "fontsan",
- "harfrust",
+ "harfrust 0.15.0",
  "log",
  "malloc_size_of_derive",
  "memmap2",
  "num-derive",
  "num-traits",
  "parking_lot",
- "read-fonts",
+ "read-fonts 0.46.0",
+ "rustc-hash",
  "serde",
  "servo-base",
  "servo-malloc-size-of",
  "servo-profile-traits",
  "servo-url",
  "servo_arc",
- "skrifa",
+ "skrifa 0.49.0",
  "stylo",
  "uuid",
  "webrender_api",
@@ -6478,7 +6503,7 @@ dependencies = [
 
 [[package]]
 name = "servo-geometry"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "app_units",
  "euclid",
@@ -6490,7 +6515,7 @@ dependencies = [
 
 [[package]]
 name = "servo-hyper-serde"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "cookie 0.18.4",
  "headers",
@@ -6503,7 +6528,7 @@ dependencies = [
 
 [[package]]
 name = "servo-jstraceable-derive"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proc-macro2",
  "syn 2.0.119",
@@ -6512,7 +6537,7 @@ dependencies = [
 
 [[package]]
 name = "servo-layout"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "app_units",
@@ -6527,7 +6552,7 @@ dependencies = [
  "icu_locale_core",
  "icu_properties",
  "icu_segmenter",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "kurbo",
  "log",
  "malloc_size_of_derive",
@@ -6575,7 +6600,7 @@ dependencies = [
 
 [[package]]
 name = "servo-layout-api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "app_units",
@@ -6611,7 +6636,7 @@ dependencies = [
 
 [[package]]
 name = "servo-malloc-size-of"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "app_units",
  "atomic_refcell",
@@ -6623,6 +6648,7 @@ dependencies = [
  "encoding_rs",
  "euclid",
  "font-types",
+ "harfrust 0.15.0",
  "hashlink",
  "headers",
  "http",
@@ -6640,7 +6666,7 @@ dependencies = [
  "servo-allocator",
  "servo-hyper-serde",
  "servo_arc",
- "skrifa",
+ "skrifa 0.49.0",
  "smallvec",
  "string_cache",
  "stylo",
@@ -6663,7 +6689,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "servo-base",
@@ -6676,7 +6702,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-audio"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "byte-slice-cast",
  "euclid",
@@ -6702,7 +6728,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-derive"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6711,7 +6737,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-dummy"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "servo-base",
@@ -6726,7 +6752,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-gstreamer"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "byte-slice-cast",
  "data-url",
@@ -6760,7 +6786,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-gstreamer-render"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "gstreamer",
  "servo-media-player",
@@ -6768,7 +6794,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-gstreamer-render-android"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "glib",
  "gstreamer",
@@ -6781,7 +6807,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-gstreamer-render-unix"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "glib",
  "gstreamer",
@@ -6796,7 +6822,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-ohos"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -6820,7 +6846,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-player"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "serde",
@@ -6832,7 +6858,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-streams"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "servo-malloc-size-of",
@@ -6841,7 +6867,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-thread"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "euclid",
  "ipc-channel",
@@ -6859,7 +6885,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "servo-malloc-size-of",
@@ -6867,7 +6893,7 @@ dependencies = [
 
 [[package]]
 name = "servo-media-webrtc"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "malloc_size_of_derive",
@@ -6878,7 +6904,7 @@ dependencies = [
 
 [[package]]
 name = "servo-metrics"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "servo-base",
@@ -6892,7 +6918,7 @@ dependencies = [
 
 [[package]]
 name = "servo-net"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "async-compression",
  "async-recursion",
@@ -6916,7 +6942,7 @@ dependencies = [
  "hyper-util",
  "imsz",
  "ipc-channel",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "log",
  "malloc_size_of_derive",
@@ -6934,8 +6960,6 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "rustls-platform-verifier",
- "sea-query",
- "sea-query-rusqlite",
  "serde",
  "servo-base",
  "servo-config",
@@ -6971,7 +6995,7 @@ dependencies = [
 
 [[package]]
 name = "servo-net-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bytes",
  "content-security-policy",
@@ -7016,7 +7040,7 @@ dependencies = [
 
 [[package]]
 name = "servo-paint"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -7050,7 +7074,7 @@ dependencies = [
 
 [[package]]
 name = "servo-paint-api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "bitflags 2.13.2",
  "crossbeam-channel",
@@ -7083,7 +7107,7 @@ dependencies = [
 
 [[package]]
 name = "servo-pixels"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "euclid",
  "ico",
@@ -7098,7 +7122,7 @@ dependencies = [
 
 [[package]]
 name = "servo-profile"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "libc",
  "log",
@@ -7115,7 +7139,7 @@ dependencies = [
 
 [[package]]
 name = "servo-profile-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "ipc-channel",
@@ -7130,7 +7154,7 @@ dependencies = [
 
 [[package]]
 name = "servo-script"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "app_units",
@@ -7159,7 +7183,7 @@ dependencies = [
  "icu_locale_core",
  "indexmap 2.15.0",
  "ipc-channel",
- "itertools 0.15.0",
+ "itertools 0.16.0",
  "jiff 1.1.1",
  "keyboard-types",
  "libc",
@@ -7242,7 +7266,7 @@ dependencies = [
 
 [[package]]
 name = "servo-script-bindings"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "atomic_refcell",
  "bitflags 2.13.2",
@@ -7288,7 +7312,7 @@ dependencies = [
 
 [[package]]
 name = "servo-script-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "accesskit",
  "bitflags 2.13.2",
@@ -7322,7 +7346,7 @@ dependencies = [
 
 [[package]]
 name = "servo-script-webcrypto"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "mozjs",
@@ -7338,7 +7362,7 @@ dependencies = [
 
 [[package]]
 name = "servo-speech-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "servo-malloc-size-of",
@@ -7346,7 +7370,7 @@ dependencies = [
 
 [[package]]
 name = "servo-storage"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "http",
@@ -7357,8 +7381,6 @@ dependencies = [
  "postcard",
  "rusqlite",
  "rustc-hash",
- "sea-query",
- "sea-query-rusqlite",
  "serde",
  "servo-base",
  "servo-config",
@@ -7375,11 +7397,12 @@ dependencies = [
 
 [[package]]
 name = "servo-storage-traits"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "malloc_size_of_derive",
  "serde",
  "servo-base",
+ "servo-config",
  "servo-malloc-size-of",
  "servo-net-traits",
  "servo-profile-traits",
@@ -7390,7 +7413,7 @@ dependencies = [
 
 [[package]]
 name = "servo-timers"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "crossbeam-channel",
  "malloc_size_of_derive",
@@ -7399,7 +7422,7 @@ dependencies = [
 
 [[package]]
 name = "servo-tracing"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7408,7 +7431,7 @@ dependencies = [
 
 [[package]]
 name = "servo-url"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "encoding_rs",
  "malloc_size_of_derive",
@@ -7421,7 +7444,7 @@ dependencies = [
 
 [[package]]
 name = "servo-wakelock"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde",
  "servo-embedder-traits",
@@ -7429,7 +7452,7 @@ dependencies = [
 
 [[package]]
 name = "servo-webrtc"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "servo-media-streams",
  "servo-media-webrtc",
@@ -7437,7 +7460,7 @@ dependencies = [
 
 [[package]]
 name = "servo-webvtt"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "html5ever",
  "markup5ever",
@@ -7446,7 +7469,7 @@ dependencies = [
 
 [[package]]
 name = "servo-webxr-api"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "euclid",
  "ipc-channel",
@@ -7461,7 +7484,7 @@ dependencies = [
 
 [[package]]
 name = "servo-xpath"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "log",
  "malloc_size_of_derive",
@@ -7472,7 +7495,7 @@ dependencies = [
 [[package]]
 name = "servo_arc"
 version = "0.7.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "serde",
  "stable_deref_trait",
@@ -7588,9 +7611,9 @@ dependencies = [
 
 [[package]]
 name = "siphasher"
-version = "1.0.5"
+version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "skrifa"
@@ -7600,7 +7623,20 @@ checksum = "a7459fb60888ad9a5f367dd293fa2fb9df142cb451aa6bfd6cd66a7d6a9b739d"
 dependencies = [
  "bytemuck",
  "once_cell",
- "read-fonts",
+ "read-fonts 0.46.0",
+ "smallvec",
+ "yoke",
+]
+
+[[package]]
+name = "skrifa"
+version = "0.50.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e85ba678a6023a063d0a78c8770f1c166674ef46af13523d05eff67430f79dfe"
+dependencies = [
+ "bytemuck",
+ "once_cell",
+ "read-fonts 0.47.0",
  "smallvec",
  "yoke",
 ]
@@ -7628,9 +7664,9 @@ checksum = "9b0e903ee191d8f7a8fbf0d712c3a1699d19e04ceba5ad1eb673053c7d938a09"
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e"
 dependencies = [
  "serde",
 ]
@@ -7653,14 +7689,12 @@ checksum = "b72d540d5c565dbe1f891d7e21ceb21d2649508306782f1066989fccb0b363d3"
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.5.5"
+version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+checksum = "96a699020b511fe064f00451f05c8730f19da4d06a1c979e601737569e8ab468"
 dependencies = [
  "cc",
- "js-sys",
  "rsqlite-vfs",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -7745,7 +7779,7 @@ version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -7753,8 +7787,8 @@ dependencies = [
 
 [[package]]
 name = "stylo"
-version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+version = "0.27.0"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "app_units",
  "arrayvec",
@@ -7812,8 +7846,8 @@ dependencies = [
 
 [[package]]
 name = "stylo_atoms"
-version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+version = "0.27.0"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "string_cache",
  "string_cache_codegen",
@@ -7821,8 +7855,8 @@ dependencies = [
 
 [[package]]
 name = "stylo_derive"
-version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+version = "0.27.0"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -7833,8 +7867,8 @@ dependencies = [
 
 [[package]]
 name = "stylo_dom"
-version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+version = "0.27.0"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "bitflags 2.13.2",
  "stylo_malloc_size_of",
@@ -7842,8 +7876,8 @@ dependencies = [
 
 [[package]]
 name = "stylo_malloc_size_of"
-version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+version = "0.27.0"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "app_units",
  "cssparser",
@@ -7861,16 +7895,16 @@ dependencies = [
 
 [[package]]
 name = "stylo_static_prefs"
-version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+version = "0.27.0"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
 name = "stylo_traits"
-version = "0.26.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+version = "0.27.0"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -8015,7 +8049,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
 dependencies = [
  "cfg-expr",
- "heck 0.5.0",
+ "heck",
  "pkg-config",
  "toml 1.2.3+spec-1.1.0",
  "version-compare",
@@ -8280,7 +8314,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 [[package]]
 name = "to_shmem"
 version = "0.9.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "cssparser",
  "hashbrown 0.17.2",
@@ -8294,7 +8328,7 @@ dependencies = [
 [[package]]
 name = "to_shmem_derive"
 version = "0.3.0"
-source = "git+https://github.com/servo/stylo?rev=c8875e6aa6cd8b83afc1677fa6834c932b96d886#c8875e6aa6cd8b83afc1677fa6834c932b96d886"
+source = "git+https://github.com/servo/stylo?rev=5ed9f7b408cce04e74a2962c03e956177357de0f#5ed9f7b408cce04e74a2962c03e956177357de0f"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -8713,15 +8747,16 @@ dependencies = [
 
 [[package]]
 name = "usvg"
-version = "0.50.0"
+version = "0.51.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bdb896f04730b97805bbc3191fc57e4bf03face0f14577dd42e783c4d8c98802"
+checksum = "df9fda038c83cfdaa2e872e0ca3256df6e5c31961285e316e642520c66d72074"
 dependencies = [
  "base64 0.23.1",
  "data-url",
+ "filtra_types",
  "flate2",
  "fontdb",
- "harfrust",
+ "harfrust 0.16.2",
  "imagesize",
  "kurbo",
  "log",
@@ -8729,7 +8764,7 @@ dependencies = [
  "roxmltree",
  "simplecss",
  "siphasher",
- "skrifa",
+ "skrifa 0.50.0",
  "strict-num",
  "svgtypes",
  "tiny-skia-path",
@@ -8801,7 +8836,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vedro"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "rusqlite",
  "uuid",
@@ -8810,7 +8845,7 @@ dependencies = [
 
 [[package]]
 name = "vedro-types"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "serde",
 ]
@@ -9968,15 +10003,15 @@ dependencies = [
 
 [[package]]
 name = "zune-core"
-version = "0.5.5"
+version = "0.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3514e5fd6f1c692bc739bae3db0800e91556c305919b06c4d757f69be1da4453"
+checksum = "7a0c9618cb48dd637f299644aee840956c4e0a4c758e53740bed4f0a780c595a"
 
 [[package]]
 name = "zune-inflate"
-version = "0.2.55"
+version = "0.2.56"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "486bacec05a987e052652dcf937e695b83e3920e19c02e01836b2d2dc561eac9"
+checksum = "f41c20b71bae2b388b396e3316503f6f3a02174633e33fa0f8bda9d8ecd3e7e1"
 dependencies = [
  "simd-adler32",
 ]
